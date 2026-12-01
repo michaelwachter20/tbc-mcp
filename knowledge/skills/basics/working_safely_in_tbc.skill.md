@@ -36,6 +36,10 @@ verified: "2026-10-13, compiled from live sessions with the user on TBC 2026.10"
   facts. Project Analyzer has usually read every document of the job into the database: `action=search` finds
   words and codes (MH-3, 12+50, C-104, RFI 12) in all of them, `action=entity` gives a person, structure, sheet or
   RFI with its files, events and story, `action=file` opens one document, `action=timeline` lists events by date.
+- The overview also lists the job's **job lessons**: lessons for this job only (how this job does a deliverable, the
+  user's method and decisions for it), Markdown documents in the job's Job Lessons folder, shared with Civil 3D MCP.
+  Read the ones that apply with `tbc_project_notes action=lesson_read` before starting and follow them; when one
+  conflicts with what the user says now, ask.
 - Follow the suite's **good practices** (listed in the server instructions; `tbc_practices action=search`).
 - Job folders are usually **copies** of a project from another drive or server, so imported files and linked data
   still point at the original location. When TBC reports a missing or unresolved file, or a path doesn't exist,
@@ -134,7 +138,11 @@ Decide by what it is about, and ask the user before saving any of them:
    TBC folder to the job's existing name when the other tools already know it. One fact per line, in the suite's
    reference formats (2026-10-03, 12+50, MH-3, C-104, RFI 12, CO 4, $12,500.00, John Smith (J. Smith)); the source
    (the open TBC project, or the user) is recorded for you. Only TBC's own facts may be updated or removed (remove
-   retires them); correct another tool's fact by adding one with `supersedes`.
+   retires them); correct another tool's fact by adding one with `supersedes`. A lesson or method the user wants
+   kept for this job only (how this job's deliverable is built, their corrections to it) is a **job lesson**, not a
+   fact: `tbc_project_notes action=lesson_write` (one Markdown document per topic in the job's Job Lessons folder;
+   read it first and replace it whole). Not facts in the database, not the User Knowledge folder, and no general
+   lesson or skill as well unless the user asks.
 3. **Engineering or company practice true on every job** (design and survey standards, naming conventions) ->
    `tbc_practices`: `practices.json` in the shared folder, used by all three tools. Only TBC's own entries may be
    changed.

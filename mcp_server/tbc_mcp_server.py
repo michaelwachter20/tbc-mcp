@@ -2165,7 +2165,8 @@ def t_execute_python(a):
 
 
 PROJECT_ACTIONS = ("list", "overview", "search", "file", "entity", "timeline", "locate", "latest", "checks",
-                   "changes", "link", "unlink", "add", "update", "remove", "files", "read")
+                   "changes", "link", "unlink", "add", "update", "remove", "files", "read", "lessons", "lesson_read",
+                   "lesson_write")
 
 
 def t_project_notes(a):
@@ -2176,12 +2177,14 @@ def t_project_notes(a):
         to), plus per action: query + limit (search), file + max_chars (file, read; read also offset), name (entity), from / to
         (timeline), path (locate), name + near (latest), severity + kind + limit (checks), since + file + limit
         (changes), folder (link, unlink), note + topics + date + key + confidence + supersedes + source (add; update
-        takes note and the same optional fields), id (update, remove), limit (list)}.
+        takes note and the same optional fields), id (update, remove), limit (list), file + offset + max_chars
+        (lesson_read), file + content (lesson_write)}.
     Which job: a named project is used as is (no TBC call), except for link and add, where the open .vce gives the
     default folder and the fact's source; otherwise the open project's path is fetched fresh from TBC and matched by
     folder. Each action is one projects.py call (see there for the rules: TBC changes only its own facts and
     folders, private values such as the bridge token and license fingerprint are refused, reference formats).
-    Writes the project database for link/unlink/add/update/remove; every other action opens it read only. Raises
+    Writes the project database for link/unlink/add/update/remove, and one document in the job's Job Lessons
+    folder for lesson_write; every other action opens the database read only. Raises
     K.KnowledgeError (also for a busy or damaged database, with what to do).
     """
     act = a.get("action", "list")
@@ -2226,6 +2229,12 @@ def t_project_notes(a):
         return P.remove_note(a.get("id"), name, path)
     if act == "files":
         return P.project_files(name, path)
+    if act == "lessons":
+        return P.lessons(name, path)
+    if act == "lesson_read":
+        return P.read_lesson(a.get("file"), name, path, int(a.get("max_chars", P.MAX_LESSON_READ)), int(a.get("offset", 0)))
+    if act == "lesson_write":
+        return P.write_lesson(a.get("file"), a.get("content"), name, path)
     return P.read_file(a.get("file"), name, path, int(a.get("max_chars", P.MAX_READ_CHARS)), int(a.get("offset", 0)))  # read
 
 
@@ -2741,6 +2750,13 @@ TOOLS += [
      "guidelines, requirements for the building type, standards, code books - read, offset continues a long one; "
      "overview lists them and search covers them; follow one when it applies and name it, and tell the user when it "
      "conflicts with a fact or the project). "
+     "JOB LESSONS: this job's own lessons (how this job does a deliverable, the user's method and decisions for it), "
+     "Markdown documents in its Job Lessons folder, shared with Civil 3D MCP: lessons lists them; lesson_read (file: its "
+     "name; optional offset, max_chars) returns one; lesson_write (file: a plain name such as 'Daily field import.md'; "
+     "content: the whole document) creates or replaces one (the old version is kept). Read the ones that apply before "
+     "working on the job. When the user wants a lesson or method kept for this job only, write a job lesson (one "
+     "document per topic, updated rather than added to in pieces; ask first), not facts in the database and not the "
+     "User Knowledge folder, and don't also make a general lesson or skill unless the user asks. "
      "Use them: the user asks about an RFI, change order or submittal -> entity or search for it; about a structure, "
      "station or sheet -> entity; before relying on an amount, revision or sheet that might be in dispute -> checks "
      "and search; the user names a file to use or copy from -> the one open in TBC, else latest (and confirm with the user it is current); 'what changed?' -> "
@@ -2777,8 +2793,10 @@ TOOLS += [
           "project": {"type": "string", "description": "Job name; omit to use the job the open TBC project belongs to."},
           "query": {"type": "string", "description": "search: words or codes (MH-3, 12+50, C-104, RFI 12)."},
           "file": {"type": "string", "description": "file, changes: a file id or its path in the job folder; read: a "
-                                                    "path inside the job's User Knowledge folder, as listed by action=files."},
-          "offset": {"type": "integer", "description": "read: start at this character (next_offset of the last read)."},
+                                                    "path inside the job's User Knowledge folder, as listed by action=files; "
+                                                    "lesson_read, lesson_write: a job lesson's file name."},
+          "content": {"type": "string", "description": "lesson_write: the whole lesson document (Markdown)."},
+          "offset": {"type": "integer", "description": "read, lesson_read: start at this character (next_offset of the last read)."},
           "name": {"type": "string", "description": "entity: a name or alias (John Smith, MH-3, C-104, RFI 12); "
                                                     "latest: a file name or path (C-104, Drawings\\C-104.dwg)."},
           "near": {"type": "string", "description": "latest: words about the file's folder (phase 2 area b)."},
@@ -2865,7 +2883,12 @@ INSTRUCTIONS = (
     "lessons, skills, scripts, panel notes, preferences (tbc_memory, tbc_skills, tbc_script, tbc_preferences): GENERAL, "
     "never project names, point IDs, coordinates, dates, layer/surface names or site features; saved on this PC, "
     "built-ins ship with TBC MCP. (b) Facts about THIS job -> tbc_project_notes: the project database SHARED with Civil "
-    "3D MCP and Project Analyzer, matched to the job by the .vce's folder. (c) Engineering or company practice true on "
+    "3D MCP and Project Analyzer, matched to the job by the .vce's folder. Lessons for ONE job (how this job does a "
+    "deliverable, the user's method and decisions for it) are job lessons: Markdown documents in the job's Job Lessons "
+    "folder (tbc_project_notes action=lessons, lesson_read, lesson_write; one document per topic, updated rather than "
+    "added to in pieces). Read the ones that apply before working on the job; save a lesson the user wants kept for this "
+    "job there, not as facts in the database and not in User Knowledge, and don't also make a general lesson or skill "
+    "from it unless the user asks. (c) Engineering or company practice true on "
     "every job (design and survey standards, naming) -> tbc_practices, shared by the suite and listed below. "
     "When you start on a project, read its overview (project_info brings a short one; tbc_project_notes "
     "action=overview for all of it) and follow its facts. Project Analyzer has usually read every document of the job "

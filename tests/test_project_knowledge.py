@@ -495,6 +495,43 @@ fresh = P.overview("Phase Two", None)["user_knowledge"]
 check(fresh["documents"] == 0 and "Empty" in fresh["hint"] and os.path.isdir(fresh["folder"]),
       "a job only TBC knows (no Project Analyzer) has an empty User Knowledge folder ready")
 
+# --- 6b. the job's lessons (Job Lessons folder, shared with Civil 3D MCP) ----------------------------------------
+jl = os.path.join(elm_dir, "Job Lessons")
+r = P.lessons(None, vce)
+check(r["job_lessons_folder"] == jl and os.path.isdir(jl) and r["lessons"] == [] and "lesson_write" in r["hint"],
+      "lessons: the folder is created empty, with how to use it")
+LESSON = "# Culvert headwall sheets\n\nUse the headwall detail from C-104 and name headwalls like MH-3.\n"
+w = P.write_lesson("Headwall sheets", LESSON, None, vce)
+check(w["action"] == "created" and w["file"] == "Headwall sheets.md" and w["title"] == "Culvert headwall sheets"
+      and "general lesson or skill" in w["hint"], "lesson_write creates a Markdown lesson ('.md' added)")
+check(open(os.path.join(jl, "Headwall sheets.md"), encoding="utf-8").read() == LESSON, "...with the text as given")
+rd = P.read_lesson("<job lessons>\\Headwall sheets.md", None, vce)
+check(rd["text"] == LESSON and not rd["truncated"], "lesson_read returns it (the search-hit prefix is accepted)")
+piece = P.read_lesson("Headwall sheets", None, vce, max_chars=7, offset=2)
+check(piece["text"] == "Culvert" and piece["truncated"] and piece["next_offset"] == 9, "lesson_read reads in pieces")
+w2 = P.write_lesson("Headwall sheets.md", "# Culvert headwall sheets\r\n\r\nRevised: use C-105.", None, vce)
+check(w2["action"] == "replaced" and open(w2["previous_version"], encoding="utf-8").read() == LESSON
+      and os.path.dirname(w2["previous_version"]) == os.path.join(jl, "Headwall sheets.backups"),
+      "replacing keeps the old version in <stem>.backups (Civil 3D MCP's naming)")
+check(open(os.path.join(jl, "Headwall sheets.md"), encoding="utf-8").read() == "# Culvert headwall sheets\n\nRevised: use C-105.\n",
+      "...and writes LF line endings with a final newline")
+check([x["file"] for x in P.lessons(None, vce)["lessons"]] == ["Headwall sheets.md"], "backups, locks and temp files aren't lessons")
+check(all(raises(lambda n=n: P.write_lesson(n, LESSON, None, vce), "lesson") for n in
+          ("..\\secret.md", "sub/x.md", "C:\\temp\\x.md", "a:b.md", "x.md.", "notes.docx")),
+      "lesson_write refuses folders, odd names and other kinds of file")
+check(raises(lambda: P.write_lesson("blank", " \n", None, vce), "empty"), "...and an empty lesson")
+check(raises(lambda: P.read_lesson("Pond outlet", None, vce), "Headwall sheets.md"), "lesson_read names the lessons there are")
+check(not os.path.exists(os.path.join(elm_dir, "secret.md")) and
+      sorted(os.listdir(jl)) == ["Headwall sheets.backups", "Headwall sheets.md"], "nothing written outside the folder")
+P.add_private("session-token-123456", "the bridge's session token")
+check(raises(lambda: P.write_lesson("t", "token session-token-123456", None, vce), "session token"), "a lesson never holds the bridge token")
+check(P.overview(None, vce)["job_lessons"]["lessons"][0]["title"] == "Culvert headwall sheets", "overview lists the job lessons")
+check(P.list_notes(None, vce, 5)["job_lessons"][0]["file"] == "Headwall sheets.md", "list lists them")
+s = P.search("revised c-105", None, vce)
+check(s["documents"][0]["path"] == "<job lessons>\\Headwall sheets.md" and s["documents"][0].get("job_lesson")
+      and "lesson_read" in s["hint"], "search finds them, marked job_lesson")
+check(P.project_files(None, vce).get("elsewhere") == ["old standard.txt"], "the Job Lessons folder isn't a file 'elsewhere'")
+
 # --- 7. the overview reaches the AI once per job -----------------------------------------------------------------
 P.reset_announcements()
 first = P.notes_once(vce) or {}
@@ -505,6 +542,8 @@ check(sorted(f["id"] for f in first.get("key_facts", [])) == ["fact-1", "fact-3"
 check("12+50" in first.get("hint", "") and "COPIED FOLDER" in first.get("copied_folder", ""), "...with the reference formats and the copy hint")
 check(os.path.join("Guidelines", "Proposal guide.pdf") in first.get("user_knowledge", []) and
       "user_knowledge" in first.get("hint", ""), "...and the names of the user's own documents for the job")
+check(first.get("job_lessons") == [{"file": "Headwall sheets.md", "title": "Culvert headwall sheets"}] and
+      "lesson_read" in first.get("hint", ""), "...and the job's lessons")
 check("Reference only" in first.get("reference_only", ""), "...and the reference-only rule")
 check(P.notes_once(vce) is None, "...and only once per server run")
 check(P.in_shared(P.projects_dir()) and P.in_shared(os.path.join(P.shared_root(), "x", "y.csv"))
@@ -986,7 +1025,9 @@ tools = {t["name"]: t for t in rpc(2, "tools/list", {})["tools"]}
 check("tbc_project_notes" in tools and "tbc_practices" in tools, "tbc_project_notes and tbc_practices are listed (%d tools)" % len(tools))
 check(set(tools["tbc_project_notes"]["inputSchema"]["properties"]["action"]["enum"]) ==
       {"list", "overview", "search", "file", "entity", "timeline", "locate", "latest", "checks", "changes", "link", "unlink",
-       "add", "update", "remove", "files", "read"}, "tbc_project_notes offers every action")
+       "add", "update", "remove", "files", "read", "lessons", "lesson_read", "lesson_write"}, "tbc_project_notes offers every action")
+check("Job Lessons" in tools["tbc_project_notes"]["description"] and "Job Lessons folder" in ins,
+      "the tool and the instructions say where job lessons go")
 desc = tools["tbc_project_notes"]["description"]
 check(all(s in desc for s in ("12+50", "MH-3", "C-104", "RFI 12", "$12,500.00", "license", "supersedes", "tbc_memory", "tbc_practices")),
       "the tool tells the AI the reference formats, privacy, supersedes and where other knowledge goes")

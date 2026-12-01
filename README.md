@@ -440,6 +440,7 @@ Documents\Project Knowledge\     (or PROJECT_KNOWLEDGE_DIR; an existing Civil3DM
   practices.json                        good practices, shared by all three tools
   projects\<job>.db                     one SQLite database per job
   projects\<job>\User Knowledge\        your own documents for the job (guidelines, requirements, standards)
+  projects\<job>\Job Lessons\           lessons for this job only, one Markdown document per topic
   civil3d\                              what Civil 3D MCP learned on this PC
   tbc\                                  what TBC MCP learned on this PC (see above)
 ```
@@ -469,6 +470,12 @@ Documents\Project Knowledge\     (or PROJECT_KNOWLEDGE_DIR; an existing Civil3DM
   a fact or the project. TBC MCP reads text files and Word, Excel and PowerPoint files itself. With Project
   Analyzer installed, every document there (PDFs and scans too) is read into the job's database, and TBC uses
   that text. Files that older versions kept directly in `projects\<job>\` are listed so you can move them in.
+- **Job lessons, per job.** Lessons that hold for one job only (how its deliverable is built, the method you settled
+  on, your corrections) go in `projects\<job>\Job Lessons\`, one Markdown document per topic that you can open and
+  edit, shared with Civil 3D MCP. `lessons` lists them, `lesson_read` opens one and `lesson_write` (file, content)
+  creates or replaces one, keeping the previous version in `<name>.backups\`. The overview, `list`, `search` and the
+  first result of a chat list them, and the AI reads the ones that apply before working on the job. It asks before
+  writing one, and doesn't also turn it into a general lesson or skill unless you ask.
 - **More than one folder per job.** When Project Analyzer reads other folders for a job (`run ... --also`), a TBC
   project in any of them belongs to the job, and `file`, `locate` and `latest` give each file's place in its own
   folder (paths starting `<job folder: NAME>\`). Emails read from Outlook (`<outlook>\`) have no file on disk.

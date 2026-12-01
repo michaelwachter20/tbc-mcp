@@ -12,6 +12,8 @@ one). In short:
     <shared>\\projects\\<slug>.backups\\   checked copies of it (Project Analyzer's, and TBC's own daily one below)
     <shared>\\projects\\<slug>\\User Knowledge\\   the user's own documents for the job (guidelines, requirements,
                                        standards); only read (Project Analyzer reads them into the database too)
+    <shared>\\projects\\<slug>\\Job Lessons\\   lessons for this job only (how it does a deliverable, the user's
+                                       method), one Markdown document per topic; lessons, lesson_read, lesson_write
     <shared>\\practices.json           good practices of the whole suite (practices.py)
 
 <shared> is the suite's folder, found the same way by all three tools (knowledge.shared_dir): PROJECT_KNOWLEDGE_DIR,
@@ -31,6 +33,8 @@ What TBC does with it:
   - writes only its own rows: facts with tool='tbc' (add with a duplicate check and fact-N taken inside a
     BEGIN IMMEDIATE transaction; update; remove = set `retired`, nothing is deleted) and folders with tool='tbc'
     (link / unlink). Another tool's fact is corrected by adding one with `supersedes` set to it.
+  - writes job lessons (lesson_write): one Markdown document in <slug>\\Job Lessons\\, replaced whole under its lock,
+    the previous version kept in <stem>.backups\\ (the same folder and naming as Civil 3D MCP)
   - creates the database when the user links a new job (runs project-db.sql, sets schema_version, project_id,
     created, project_name), and imports an old <slug>.json notes file once, on the first write (import_json_notes,
     as the contract says); until then a read builds the notes in memory from the JSON file
@@ -56,10 +60,12 @@ import ntpath
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import time
 import urllib.parse
 
+import knowledge as K
 import office_text
 from knowledge import KnowledgeError, shared_root  # noqa: F401 (re-exported for callers)
 
@@ -70,6 +76,12 @@ SCHEMA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "project-
 MAX_READ_CHARS = 20000                # action=read (a document in the job's User Knowledge folder)
 USER_KNOWLEDGE_FOLDER = "User Knowledge"
 USER_PREFIX = "<user knowledge>\\"   # files.path of a user-knowledge document read by Project Analyzer
+JOB_LESSONS_FOLDER = "Job Lessons"    # <shared>\projects\<slug>\Job Lessons\: lessons for one job (lesson_*)
+LESSONS_PREFIX = "<job lessons>\\"   # how a job lesson is written in search hits
+LESSON_EXTENSIONS = (".md", ".txt")
+MAX_LESSON_CHARS = 200000             # largest job lesson written
+MAX_LESSON_READ = 50000               # action=lesson_read: characters per piece by default
+LESSON_VERSIONS_KEPT = 10             # older versions of a job lesson kept in <stem>.backups\
 # The job's other folders (contract: "More than one folder per job"): meta job_folders [{"name", "path"}]; their files'
 # paths start with "<job folder: NAME>\\". on_disk gives any stored path's place on this computer.
 FOLDER_PREFIX = "<job folder: "
@@ -1263,9 +1275,11 @@ def describe(job, limit=100):
         total = _count(db, "SELECT COUNT(*) FROM facts f WHERE " + _CURRENT)
         r.update({"folders": _folders(db), "facts": _facts(db, limit=limit), "facts_total": total,
                   "user_knowledge_folder": _ensure_files_dir(job),
+                  "job_lessons_folder": _ensure_lessons_dir(job), "job_lessons": _lesson_list(job_lessons_dir(job)),
                   "hint": "Facts from every tool ('by': tbc, civil3d, project-analyzer). Only TBC's own can be "
                           "updated or removed. For the whole picture use action=overview; to find anything in the "
-                          "job's documents use action=search."})
+                          "job's documents use action=search. job_lessons are this job's own lessons "
+                          "(action=lesson_read)."})
         if total > limit:
             r["more"] = "%d more facts: use action=search (query) to find them." % (total - limit)
         hint = _copy_hint(db)
@@ -1324,6 +1338,8 @@ def overview(name, active_path):
             "SELECT name, aliases, files FROM intel_entities WHERE type = 'person' ORDER BY files DESC, name LIMIT 15")]
         r["missing_files"] = _missing_files(db)
         r["user_knowledge"] = user_knowledge_summary(job, db)
+        r["job_lessons"] = {"folder": _ensure_lessons_dir(job), "lessons": _lesson_list(job_lessons_dir(job)),
+                            "hint": USE_JOB_LESSONS}
         hint = _copy_hint(db)
         if hint:
             r["copied_folder"] = hint
@@ -1332,7 +1348,7 @@ def overview(name, active_path):
         r["practices"] = [{"id": p["id"], "practice": p["practice"]} for p in practices.current()]
     except Exception:
         pass  # practices are advice; a broken practices.json never breaks the overview
-    r["hint"] = ("Follow the key facts, rules and the user's own documents (user_knowledge). Before relying on something in checks_high, tell the user. Look things "
+    r["hint"] = ("Follow the key facts, rules, the job's lessons (job_lessons: read the ones that apply with action=lesson_read) and the user's own documents (user_knowledge). Before relying on something in checks_high, tell the user. Look things "
                  "up with action=search (words, codes like MH-3 or 12+50), action=entity (a person, structure, sheet, "
                  "RFI), action=file, action=timeline, action=latest (the newest version of a file), action=checks (every "
                  "problem to check) and action=changes (what changed lately).")
@@ -1389,11 +1405,13 @@ def search(query, name, active_path, limit=20):
                 hit["user_knowledge"] = True
             hits.append(hit)
         hits += _search_unread(job, db, words, max(int(limit) - len(hits), 0))
+        lesson_hits = _search_lessons(job, words, int(limit))
         where = " AND ".join(["(f.fact LIKE ? OR f.topics LIKE ?)"] * len(words))
         args = [a for w in words for a in ("%" + w + "%",) * 2]
-        r.update({"query": query, "documents": hits, "facts": _facts(db, where, args, limit=int(limit))})
+        r.update({"query": query, "documents": lesson_hits + hits, "facts": _facts(db, where, args, limit=int(limit))})
         r["hint"] = ("Open a document with action=file (file=<id or path>); one marked user_knowledge (the user's own "
-                     "guidelines and requirements) also with action=read (file=<its path without '<user knowledge>\\'>). "
+                     "guidelines and requirements) also with action=read (file=<its path without '<user knowledge>\\'>); "
+                     "one marked job_lesson (this job's own lesson) with action=lesson_read (file=<its name>). "
                      "Codes are matched as phrases (MH-3 finds 'MH 3' and 'MH-3').")
     return r
 
@@ -1930,7 +1948,7 @@ def _long(path, always=False):
 
 def list_files(directory, limit=500, skip=None, problems=None):
     """Files under a folder: relative path, size and UTC modified time, sorted, at most `limit`. `skip`: a
-    subfolder name (any case) left out at the top level. Long paths are read in their \\\\?\\ form; a file or folder
+    subfolder name, or a tuple of them (any case), left out at the top level. Long paths are read in their \\\\?\\ form; a file or folder
     that can't be read is left out and, when `problems` is a list, noted there ({path, error}). Returns
     (files, truncated)."""
     files, truncated = [], False
@@ -1945,7 +1963,8 @@ def list_files(directory, limit=500, skip=None, problems=None):
 
         for dp, dns, fns in os.walk(root, onerror=failed):
             if skip and dp == root:
-                dns[:] = [d for d in dns if d.lower() != skip.lower()]
+                skipped = {s.lower() for s in ((skip,) if isinstance(skip, str) else skip)}
+                dns[:] = [d for d in dns if d.lower() not in skipped]
             dns.sort()
             sub = dp[len(root):].lstrip("\\/")
             for fn in sorted(fns):
@@ -2044,8 +2063,9 @@ def _direct_text(full, limit):
 
 
 def _legacy_files(job):
-    """Files put directly in <slug>\\ by versions before User Knowledge (not read; listed so they can be moved)."""
-    files, _ = list_files(os.path.splitext(job["db"])[0], limit=100, skip=USER_KNOWLEDGE_FOLDER)
+    """Files put directly in <slug>\\ by versions before User Knowledge (not read; listed so they can be moved). The
+    Job Lessons folder is the job's lessons, not such a file."""
+    files, _ = list_files(os.path.splitext(job["db"])[0], limit=100, skip=(USER_KNOWLEDGE_FOLDER, JOB_LESSONS_FOLDER))
     return [f["path"] for f in files]
 
 
@@ -2212,6 +2232,190 @@ def _search_unread(job, db, words, limit):
 
 
 # ---------------------------------------------------------------------------
+# the job's lessons: <shared>\projects\<slug>\Job Lessons\ (lessons for ONE job: how this job does a deliverable, the
+# user's method and decisions for it), one Markdown document per topic. Written by TBC MCP and Civil 3D MCP alike
+# (same folder, same <name>.lock, same backups as civil3d-mcp-unified's jobLessons.ts): a whole document is replaced,
+# its previous version copied to <stem>.backups\<stem> <date> <time><ext> first. Job data is allowed here (that is the
+# point); general how-to belongs in tbc_memory / tbc_skills, which refuse job data.
+# ---------------------------------------------------------------------------
+USE_JOB_LESSONS = ("Job lessons are this job's own lessons (how this job does a deliverable, the user's method and "
+                   "decisions): before working on something a lesson covers, read it with action=lesson_read and follow "
+                   "it; when it conflicts with what the user says now, ask. Keep a lesson for this job with "
+                   "action=lesson_write (ask the user first; update the topic's document rather than adding short "
+                   "notes), and don't also make a general lesson or skill from it unless the user asks.")
+_LESSON_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def job_lessons_dir(job):
+    """<shared>\\projects\\<slug>\\Job Lessons for a job (next to User Knowledge)."""
+    return os.path.join(os.path.splitext(job["db"])[0], JOB_LESSONS_FOLDER)
+
+
+def _ensure_lessons_dir(job):
+    """The job's Job Lessons folder, created (empty) when missing."""
+    d = job_lessons_dir(job)
+    os.makedirs(_long(d), exist_ok=True)
+    return d
+
+
+def lesson_title(text, fallback):
+    """The first Markdown heading, else the first non-empty line, of a lesson (at most 200 characters)."""
+    lines = [line.strip() for line in (text or "").lstrip("﻿").splitlines() if line.strip()]
+    heading = next((line for line in lines if line.startswith("#")), None)
+    title = re.sub(r"^#+\s*", "", heading if heading is not None else (lines[0] if lines else "")).strip()
+    return (title or fallback)[:200]
+
+
+def _lesson_list(d):
+    """The lesson documents directly in the folder (.md, .txt; no backups, locks, temp or Office lock files), by name."""
+    out = []
+    try:
+        names = os.listdir(_long(d, always=True))
+    except OSError:
+        return out
+    for fn in names:
+        full = os.path.join(d, fn)
+        if fn.startswith(("~$", ".")) or os.path.splitext(fn)[1].lower() not in LESSON_EXTENSIONS:
+            continue
+        try:
+            st = os.stat(_long(full))
+            if not os.path.isfile(_long(full)):
+                continue
+            text = _read_lesson_text(full) if st.st_size <= MAX_LESSON_CHARS * 4 else ""
+        except (OSError, UnicodeDecodeError):
+            continue  # removed or locked while listing
+        out.append({"file": fn, "title": lesson_title(text, os.path.splitext(fn)[0]),
+                    "modified": datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc)
+                    .isoformat(timespec="seconds").replace("+00:00", "Z")})
+    return sorted(out, key=lambda x: x["file"].lower())
+
+
+def _read_lesson_text(full):
+    with open(_long(full), "r", encoding="utf-8-sig", errors="replace") as f:
+        return f.read()
+
+
+def lesson_path(d, name):
+    """The absolute path of the lesson `name` (a plain file name; '.md' added without an extension; the
+    '<job lessons>\\' prefix allowed) in folder `d`. KnowledgeError for a path, a name Windows can't use, or a file
+    that isn't .md or .txt."""
+    wanted = (name or "").strip()
+    if wanted.lower().startswith(LESSONS_PREFIX):
+        wanted = wanted[len(LESSONS_PREFIX):]
+    if not wanted or _LESSON_NAME.search(wanted) or wanted in (".", "..") or wanted.endswith((".", " ")):
+        raise KnowledgeError("%r isn't a lesson file name: give a plain name such as \"Daily field import.md\" (no "
+                             "folders, none of < > : \" / \\ | ? *)." % (name or ""))
+    ext = os.path.splitext(wanted)[1].lower()
+    if not ext:
+        wanted += ".md"
+    elif ext not in LESSON_EXTENSIONS:
+        raise KnowledgeError("Job lessons are .md or .txt documents; %r is not." % name)
+    return os.path.join(d, wanted)
+
+
+def _keep_lesson_backup(path, keep=LESSON_VERSIONS_KEPT):
+    """Copy a lesson about to be replaced to <stem>.backups\\<stem> <date> <time><ext> (local time, the suite's
+    naming) and keep the newest `keep`. Returns the copy, or None (no file, or the copy failed: never stops a write)."""
+    if not os.path.isfile(_long(path)):
+        return None
+    stem, ext = os.path.splitext(os.path.basename(path))
+    folder = os.path.join(os.path.dirname(path), stem + ".backups")
+    target = os.path.join(folder, "%s %s%s" % (stem, datetime.datetime.now().strftime("%Y-%m-%d %H%M%S"), ext))
+    try:
+        os.makedirs(_long(folder), exist_ok=True)
+        shutil.copy2(_long(path), _long(target))
+        pattern = re.compile(r"^%s \d{4}-\d{2}-\d{2} \d{6}%s$" % (re.escape(stem), re.escape(ext)), re.I)
+        copies = sorted(fn for fn in os.listdir(_long(folder, always=True)) if pattern.match(fn))
+        for old in copies[:-keep] if len(copies) > keep else []:
+            try:
+                os.remove(_long(os.path.join(folder, old)))
+            except OSError:
+                pass  # in use: removed next time
+        return target
+    except OSError:
+        return None
+
+
+def lessons(name, active_path):
+    """action=lessons: the job's Job Lessons folder (created when missing) and the lessons in it."""
+    job = resolve(name, active_path)
+    d = _ensure_lessons_dir(job)
+    found = _lesson_list(d)
+    return {"project": job["name"], "job_lessons_folder": d, "lessons": found,
+            "hint": USE_JOB_LESSONS if found else
+            "No job lessons yet. When the user wants something kept for this job only, write it with "
+            "action=lesson_write (file, content). " + USE_JOB_LESSONS}
+
+
+def read_lesson(file, name, active_path, max_chars=MAX_LESSON_READ, offset=0):
+    """action=lesson_read: one job lesson's text, in pieces when long (offset, max_chars)."""
+    job = resolve(name, active_path)
+    d = _ensure_lessons_dir(job)
+    full = lesson_path(d, file)
+    if not os.path.isfile(_long(full)):
+        names = [x["file"] for x in _lesson_list(d)]
+        raise KnowledgeError("No job lesson %r in %s. %s" % (os.path.basename(full), d, "There are: %s." % "; ".join(names)
+                                                               if names else "There are none yet."))
+    text = _read_lesson_text(full)
+    max_chars, offset = max(int(max_chars), 1), max(int(offset or 0), 0)
+    end = offset + max_chars
+    r = {"project": job["name"], "file": os.path.basename(full), "path": full,
+         "title": lesson_title(text, os.path.splitext(os.path.basename(full))[0]), "chars": len(text),
+         "offset": offset, "text": text[offset:end], "truncated": end < len(text), "hint": USE_JOB_LESSONS}
+    if end < len(text):
+        r["next_offset"] = end
+    return r
+
+
+def write_lesson(file, content, name, active_path):
+    """action=lesson_write: create or replace one whole job lesson (Markdown, UTF-8) under the file's lock; the
+    previous version is kept in its backups folder. Refuses the bridge token and license details (_private)."""
+    job = resolve(name, active_path)
+    d = _ensure_lessons_dir(job)
+    full = lesson_path(d, file)
+    text = (content or "").replace("\r\n", "\n")
+    if not text.strip():
+        raise KnowledgeError("The lesson is empty; give its whole text in content (Markdown).")
+    if len(text) > MAX_LESSON_CHARS:
+        raise KnowledgeError("The lesson is %d characters; split it into lessons of at most %d."
+                             % (len(text), MAX_LESSON_CHARS))
+    low = text.lower()
+    secret = sorted({what for value, what in _private.items() if value in low})
+    if secret:
+        raise KnowledgeError("A job lesson must not contain %s; rewrite it without that." % " or ".join(secret))
+    with K.file_lock(full):
+        existed = os.path.isfile(_long(full))
+        backup = _keep_lesson_backup(full) if existed else None
+        K._write(full, text if text.endswith("\n") else text + "\n")
+    r = {"success": True, "project": job["name"], "file": os.path.basename(full), "path": full,
+         "title": lesson_title(text, os.path.splitext(os.path.basename(full))[0]),
+         "action": "replaced" if existed else "created",
+         "hint": "Saved as this job's lesson. Retire job-database notes it replaces (action=remove) so the job has one "
+                 "place for each lesson. Don't also make a general lesson or skill from it unless the user asks."}
+    if backup:
+        r["previous_version"] = backup
+    return r
+
+
+def _search_lessons(job, words, limit):
+    """Hits in the job's lessons that have every word, with a snippet around the first one."""
+    d = job_lessons_dir(job)
+    hits = []
+    for x in _lesson_list(d):
+        if len(hits) >= limit:
+            break
+        try:
+            text = _read_lesson_text(os.path.join(d, x["file"]))
+        except OSError:
+            continue
+        low = text.lower()
+        if all(w in low for w in words):
+            hits.append({"file": None, "path": LESSONS_PREFIX + x["file"], "part": x["title"], "job_lesson": True,
+                         "snippet": _snippet(text, words)})
+    return hits
+
+
+# ---------------------------------------------------------------------------
 # once per job and server run: a short overview attached to the first result of a session
 # ---------------------------------------------------------------------------
 _announced = set()
@@ -2229,9 +2433,10 @@ def notes_once(active_path):
             facts = _count(db, "SELECT COUNT(*) FROM facts f WHERE " + _CURRENT)
             files = _count(db, "SELECT COUNT(*) FROM files WHERE substr(path, 1, ?) <> ?", (len(USER_PREFIX), USER_PREFIX))
             user_docs, _ = list_files(user_knowledge_dir(job), limit=31)
+            job_lessons = _lesson_list(job_lessons_dir(job))
             checks = [{"id": c["id"], "title": c["title"]} for c in db.execute(
                 "SELECT id, title FROM intel_checks WHERE severity = 'high' ORDER BY id LIMIT 10").fetchall()]
-            if not facts and not files and not checks and not user_docs:
+            if not facts and not files and not checks and not user_docs and not job_lessons:
                 return None
             _announced.add(job["db"])
             r = {"project": _meta(db, "project_name") or job["name"], "facts": facts, "files": files,
@@ -2241,10 +2446,12 @@ def notes_once(active_path):
                  "checks_high_total": _count(db, "SELECT COUNT(*) FROM intel_checks WHERE severity = 'high'"),
                  "missing_files": _missing_files(db),
                  "user_knowledge": [f["path"] for f in user_docs[:30]],
+                 "job_lessons": [{"file": x["file"], "title": x["title"]} for x in job_lessons[:30]],
                  "reference_only": reference_only(db),
                  "hint": "The job's shared project database (also used by Civil 3D MCP and Project Analyzer). Follow "
                          "these facts and the user's own documents for the job (user_knowledge: guidelines, "
-                         "requirements; tbc_project_notes action=read opens one); mention checks_high that bear on the task. More: tbc_project_notes "
+                         "requirements; tbc_project_notes action=read opens one) and the job's own lessons (job_lessons: "
+                         "read the ones that apply with action=lesson_read before starting); mention checks_high that bear on the task. More: tbc_project_notes "
                          "action=overview / search / entity / file / timeline / latest / checks / changes. Add what you "
                          "learn about this job with "
                          "action=add (ask the user first), in the suite's reference formats: %s." % REFERENCE_FORMATS}
