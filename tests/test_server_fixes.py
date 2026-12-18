@@ -447,8 +447,14 @@ except SE.SessionProblem as ex:
 check(SE.use(2, alive)["sessionNumber"] == 2 and SE.resolve(alive)["key"] == "b" * 64, "use() picks session 2")
 check("key" not in SE.public(SE.resolve(alive)), "public() never shows the key")
 os.remove(os.path.join(sdir, "1002.json"))
-check(SE.resolve(alive)["sessionNumber"] == 1 and SE.chosen() is None,
-      "the chosen session went away and exactly one runs: that one is used and the choice forgotten")
+try:
+    SE.resolve(alive)
+    check(False, "the chosen session went away and exactly one other runs -> TBC.UNAVAILABLE")
+except SE.SessionProblem as ex:
+    check(ex.code == "TBC.UNAVAILABLE" and SE.chosen() == 2,
+          "the chosen session went away and exactly one other runs -> TBC.UNAVAILABLE, no switch by itself")
+check(SE.use(1, alive)["sessionNumber"] == 1 and SE.resolve(alive)["sessionNumber"] == 1,
+      "after the user picks again (use 1) requests go to session 1")
 alive3 = lambda pid: pid in (1001, 1002, 1003)  # noqa: E731
 write_session(1002, 2, key="b" * 64)
 write_session(1003, 3, key="d" * 64)
