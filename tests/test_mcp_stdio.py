@@ -1,18 +1,18 @@
 # Written for and verified on Trimble Business Center 2026.10 (build 44.0.9666.28609). For a newer release, ADD handling for it and keep the 2026.10 behaviour (see README > TBC versions).
 """
 End-to-end smoke test: spawn the MCP server over stdio and call tools.
-Usage: python test_mcp_stdio.py [info_file]
-With an info file from ipy_bridge_harness.py this tests bridge comms outside TBC;
+Usage: python test_mcp_stdio.py [sessions_folder]
+With the sessions folder ipy_bridge_harness.py writes to, this tests bridge comms outside TBC;
 with no argument it uses the real bridge (TBC running + macro started).
 
 Needs TBC
-    With no argument: yes (TBC 2026.10, a project open, MCP Bridge on). With an info file argument: no TBC,
+    With no argument: yes (TBC, a project open, the AI connection on). With a sessions folder argument: no TBC,
     but a bridge stand-in must be listening, e.g. tests\\dev\\ipy_bridge_harness.py run under TBC's
-    IronPython (see tests\\dev\\run_ipy.ps1), which writes that info file.
+    IronPython (see tests\\dev\\run_ipy.ps1), which writes its session file there.
 
 How to run
     py -3.12 tests\\test_mcp_stdio.py
-    py -3.12 tests\\test_mcp_stdio.py <path to the harness's info file>
+    py -3.12 tests\\test_mcp_stdio.py <the harness's sessions folder>
 
 What it does
     Starts the server as an MCP client would (stdio, one JSON-RPC message per line), runs initialize,
@@ -33,9 +33,10 @@ import json, os, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))
 server = os.path.join(here, "..", "mcp_server", "tbc_mcp_server.py")
 env = dict(os.environ)
-# point the server at the harness's info file instead of the real bridge's
+# point the server at the harness's session folder instead of the real bridge's (and no legacy file)
 if len(sys.argv) > 1:
-    env["TBC_MCP_INFO"] = sys.argv[1]
+    env["TBC_MCP_SESSIONS_DIR"] = sys.argv[1]
+    env["TBC_MCP_INFO"] = os.path.join(sys.argv[1], "no_legacy_bridge.json")
 p = subprocess.Popen([sys.executable, server], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
                      text=True, encoding="utf-8")
 # JSON-RPC request id counter

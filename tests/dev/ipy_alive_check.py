@@ -12,8 +12,8 @@ How to run
     powershell -ExecutionPolicy Bypass -File tests\\dev\\run_ipy.ps1 tests\\dev\\ipy_alive_check.py
 
 What it creates and cleans up
-    A bridge listening on 127.0.0.1 port 47910 (or the next free one) with its own info file
-    %TEMP%\\tbc_mcp_alive_test.json instead of the real one; stopped and the AppDomain slot cleared at the end.
+    A bridge listening on 127.0.0.1 port 47910 (or the next free one) with its session file and settings in
+    %TEMP%\\tbc_mcp_alive_test instead of the real folders; stopped and the AppDomain slot cleared at the end.
 
 Output / pass
     Three console lines, read by eye: expected True/True while running, False/False after the listener died,
@@ -24,8 +24,14 @@ import sys, os, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "..", "..", "tbc_macro"))
 import TbcMcpBridge as B
 from System import AppDomain
-# never touch the real bridge's info file
-B.INFO_FILE = os.path.join(tempfile.gettempdir(), "tbc_mcp_alive_test.json")
+# never touch the real bridge's session folder, settings or log
+_tmp = os.path.join(tempfile.gettempdir(), "tbc_mcp_alive_test")
+B.USER_DIR = _tmp
+B.SESSIONS_DIR = os.path.join(_tmp, "sessions")
+B.PERMISSIONS_FILE = os.path.join(_tmp, "ai-permissions.json")
+B.PASSWORD_FILE = os.path.join(_tmp, "connection-password.dat")
+B.LOG_FILE = os.path.join(_tmp, "bridge.log")
+B.LEGACY_INFO_FILE = os.path.join(_tmp, "legacy.json")
 # TbcHandlers(None): no TBC project/UI behind it; a port away from the real bridge's 47821
 srv = B.BridgeServer(B.TbcHandlers(None), None, port=47910)
 srv.start()
