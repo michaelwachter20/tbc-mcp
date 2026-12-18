@@ -447,11 +447,19 @@ except SE.SessionProblem as ex:
 check(SE.use(2, alive)["sessionNumber"] == 2 and SE.resolve(alive)["key"] == "b" * 64, "use() picks session 2")
 check("key" not in SE.public(SE.resolve(alive)), "public() never shows the key")
 os.remove(os.path.join(sdir, "1002.json"))
+check(SE.resolve(alive)["sessionNumber"] == 1 and SE.chosen() is None,
+      "the chosen session went away and exactly one runs: that one is used and the choice forgotten")
+alive3 = lambda pid: pid in (1001, 1002, 1003)  # noqa: E731
+write_session(1002, 2, key="b" * 64)
+write_session(1003, 3, key="d" * 64)
+SE.use(3, alive3)
+os.remove(os.path.join(sdir, "1003.json"))
 try:
-    SE.resolve(alive)
-    check(False, "the chosen session went away -> TBC.UNAVAILABLE")
+    SE.resolve(alive3)
+    check(False, "the chosen session went away with two others running -> TBC.UNAVAILABLE")
 except SE.SessionProblem as ex:
-    check(ex.code == "TBC.UNAVAILABLE", "the chosen session went away -> TBC.UNAVAILABLE, never another one")
+    check(ex.code == "TBC.UNAVAILABLE", "the chosen session went away with two others running -> TBC.UNAVAILABLE, never a guess")
+os.remove(os.path.join(sdir, "1002.json"))
 SE._chosen["number"] = None
 SE.remember_grant("a" * 64, "c" * 64)
 check(SE.resolve(alive)["grant"] == "c" * 64, "an unlock grant is sent with the session's requests")
@@ -564,6 +572,19 @@ res = S.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"n
 check(res["isError"] and res["_meta"]["errorCode"] == "TBC.OBJECT_NOT_FOUND" and res["_meta"]["outcome"] == "not_started"
       and res["content"][0]["text"].startswith("[TBC.OBJECT_NOT_FOUND, outcome: not_started]"),
       "an error result carries its code and outcome")
+
+# --- 16. 0.6.0: the user's rules come with the first result when the briefing skill wasn't read ------------------
+K.add_pref("Close the panels you opened when done")
+S._briefing.update(read=False, sent=False)
+first, second = {"a": 1}, {"b": 2}
+S.with_briefing("list_layers", first)
+S.with_briefing("list_layers", second)
+check("Close the panels you opened" in first.get("for_this_user", "") and "read_first" in first
+      and "for_this_user" not in second, "the first result of a chat that skipped working_safely_in_tbc brings the rules, once")
+S._briefing.update(read=True, sent=False)
+third = {"c": 3}
+S.with_briefing("list_layers", third)
+check("for_this_user" not in third, "...and none once the skill was read")
 
 shutil.rmtree(work, ignore_errors=True)
 sys.exit(0 if ok else 1)

@@ -166,7 +166,8 @@ def resolve(alive=None):
 
     Order (as Civil 3D MCP's resolveTarget):
       1. TBC_MCP_PORT + TBC_MCP_TOKEN in the environment: that port and key (manual connection, no file).
-      2. A session chosen with use(): used while it runs; gone -> TBC.UNAVAILABLE (nothing sent).
+      2. A session chosen with use(): used while it runs; gone -> the only running session if there is exactly
+         one (the choice is forgotten), else TBC.UNAVAILABLE (nothing sent).
       3. Exactly one running session: that one.
       4. Several: TBC.SESSION_REQUIRED, naming them (the AI asks the user which; nothing sent).
       5. None: bridge 0.2.0's info file if there is one, else TBC.NOT_RUNNING.
@@ -182,6 +183,12 @@ def resolve(alive=None):
         for s in sessions:
             if s["sessionNumber"] == chosen:
                 return dict(s, grant=_grants.get(s["key"]))
+        if len(sessions) == 1:
+            # The chosen window went away (TBC restarted) and exactly one runs now: use it instead of failing every
+            # call until the AI chooses again (seen live with Civil 3D MCP's sessions).
+            _chosen["number"] = None
+            s = sessions[0]
+            return dict(s, grant=_grants.get(s["key"]))
         raise SessionProblem("TBC.UNAVAILABLE",
                              "The chosen TBC session %s has closed or turned its AI connection off. Running sessions: "
                              "%s. Ask the user which one to use (tbc_session action=use). Nothing was sent."

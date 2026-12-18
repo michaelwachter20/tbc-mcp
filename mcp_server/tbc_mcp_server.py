@@ -1408,6 +1408,7 @@ def t_skills(a):
             text = ("NOTE: this skill mentions commands that THIS user's TBC license does not include: %s. "
                     "Skills may have been written on a machine with a different license.\n\n" % ", ".join(bad)) + text
         if a["name"] == BRIEFING_SKILL:
+            _briefing["read"] = True
             # The user's preferences, the suite's practices and the user's own skills (they no longer fit in the
             # server instructions: Claude Code keeps only their first 4,096 characters)
             brief = K.knowledge_briefing()
@@ -3188,6 +3189,29 @@ def result_text(value):
     return json.dumps(value, indent=1, ensure_ascii=False)
 
 
+# Whether this server run's AI read working_safely_in_tbc, and whether the briefing was already handed out
+_briefing = {"read": False, "sent": False}
+
+
+def with_briefing(name, value):
+    """Add the user's preferences, practices and own skills ("for_this_user") to the first tool result of a chat
+    whose AI hasn't read working_safely_in_tbc yet. The instructions tell it to read the skill first, but whether an
+    AI does can't be relied on (Civil 3D MCP's experience: what reliably reached the AI was what came with tool
+    results), so the user's rules come along once either way. Only dict results; never raises."""
+    if _briefing["read"] or _briefing["sent"] or not isinstance(value, dict) or name == "tbc_skills":
+        return
+    try:
+        brief = K.knowledge_briefing()
+    except Exception:
+        brief = ""
+    _briefing["sent"] = True
+    if brief:
+        value["for_this_user"] = brief
+        value["read_first"] = ("You haven't read the skill '%s' in this chat: read it now (tbc_skills action=read) for "
+                               "the full rules. The user's preferences and the suite's practices are in "
+                               "for_this_user." % BRIEFING_SKILL)
+
+
 def error_result(name, tool, args, rid, code, message, outcome, t0):
     """The MCP result of a failed tool call (as Civil 3D MCP's buildToolErrorResult): the message headed by its code
     and outcome, the outcome's advice when the tool can change the project, then failure advice (answers.advise)
@@ -3258,6 +3282,7 @@ def handle(msg):
             # Internal key, not part of the text result: the PNG to attach (tbc_view screenshot)
             img = value.pop("_image_path", None) if isinstance(value, dict) else None
             # An answer too big to send at once is cut, and kept for tbc_report (answers.fit)
+            with_briefing(name, value)
             value = A.fit(name, value)
             content = [{"type": "text", "text": result_text(value)}]
             if img:

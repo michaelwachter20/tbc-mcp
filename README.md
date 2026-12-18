@@ -182,7 +182,10 @@ itself when TBC restarts.
 
 Each TBC window that turns the connection on is a numbered session on its own port (Session 1 on 47821 up to
 Session 10 on 47830). With one, the AI uses it by itself; with several, it asks you which number and switches with
-`tbc_session`.
+`tbc_session`. If the chosen window closes (say TBC restarted) and exactly one is left, that one is used.
+
+If the AI skipped reading `working_safely_in_tbc`, the first answer it gets in a chat brings your preferences and the
+practices anyway (`for_this_user`), with a reminder to read the skill.
 
 ### Updating
 
