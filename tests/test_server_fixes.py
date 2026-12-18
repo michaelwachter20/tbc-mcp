@@ -39,7 +39,7 @@ general = os.path.join(work, "general")
 os.makedirs(os.path.join(general, "commands"))
 os.environ.update({"TBC_MCP_KNOWLEDGE_DIR": general, "PROJECT_KNOWLEDGE_DIR": os.path.join(work, "shared"),
                    "TBC_MCP_INFO": os.path.join(work, "no_bridge.json"), "TBC_MCP_EXIT_WITH_TBC": "0",
-                   "TBC_MCP_USER_DIR": os.path.join(work, "user")})
+                   "TBC_MCP_USER_DIR": os.path.join(work, "user"), "TBC_MCP_SESSIONS_DIR": os.path.join(work, "no_sessions")})
 sys.path.insert(0, os.path.join(repo, "mcp_server"))
 sys.path.insert(0, here)
 import tbc_mcp_server as S  # noqa: E402
@@ -409,6 +409,161 @@ with patched(S, wait_idle=lambda *a, **k: 0, dialogs_snapshot=lambda *a, **k: []
     T.run([t_one], ["--manual"], manual=[t_two])
     T.run([t_one], ["two"], manual=[t_two])
 check(ran == ["one", "one", "two", "two"], "MANUAL tests run only when named or with --manual: %s" % ran)
+
+# --- 12. 0.6.0: sessions (sessions.py), as Civil 3D MCP 3.x -----------------------------------------------------
+import re  # noqa: E402
+import sessions as SE  # noqa: E402
+import answers as AN  # noqa: E402
+K = S.K
+sdir = os.environ["TBC_MCP_SESSIONS_DIR"]
+os.makedirs(sdir, exist_ok=True)
+
+
+def write_session(pid, num, key="a" * 64, **extra):
+    """A session file as bridge 0.3.0 writes it."""
+    d = dict(protocol=1, sessionNumber=num, host="127.0.0.1", port=47820 + num, processId=pid, key=key,
+             bridgeVersion="0.3.0", passwordRequired=False, **extra)
+    with open(os.path.join(sdir, "%d.json" % pid), "w", encoding="utf-8") as f:
+        json.dump(d, f)
+
+
+alive = lambda pid: pid in (1001, 1002)  # noqa: E731  pids 1001 and 1002 "run"; anything else has exited
+check(raises(lambda: SE.resolve(alive), "No TBC window has the AI connection on"), "no session -> TBC.NOT_RUNNING")
+write_session(1001, 1)
+write_session(9999, 3)            # a crashed TBC's file: ignored
+with open(os.path.join(sdir, "notes.json"), "w") as f:
+    f.write("{}")                 # not <digits>.json: ignored
+with open(os.path.join(sdir, "1003.json"), "w") as f:
+    f.write("{half")              # half-written: ignored
+s1 = SE.resolve(alive)
+check(s1["sessionNumber"] == 1 and s1["port"] == 47821 and s1["key"] == "a" * 64, "one running session is used by itself")
+write_session(1002, 2, key="b" * 64)
+try:
+    SE.resolve(alive)
+    check(False, "two sessions -> TBC.SESSION_REQUIRED")
+except SE.SessionProblem as ex:
+    check(ex.code == "TBC.SESSION_REQUIRED" and "sessions 1, 2" in str(ex) and "Nothing was sent" in str(ex),
+          "two sessions -> TBC.SESSION_REQUIRED naming them: %s" % ex)
+check(SE.use(2, alive)["sessionNumber"] == 2 and SE.resolve(alive)["key"] == "b" * 64, "use() picks session 2")
+check("key" not in SE.public(SE.resolve(alive)), "public() never shows the key")
+os.remove(os.path.join(sdir, "1002.json"))
+try:
+    SE.resolve(alive)
+    check(False, "the chosen session went away -> TBC.UNAVAILABLE")
+except SE.SessionProblem as ex:
+    check(ex.code == "TBC.UNAVAILABLE", "the chosen session went away -> TBC.UNAVAILABLE, never another one")
+SE._chosen["number"] = None
+SE.remember_grant("a" * 64, "c" * 64)
+check(SE.resolve(alive)["grant"] == "c" * 64, "an unlock grant is sent with the session's requests")
+SE.forget_grant("a" * 64)
+for n in os.listdir(sdir):
+    os.remove(os.path.join(sdir, n))
+legacy = os.environ["TBC_MCP_INFO"]
+with open(legacy, "w") as f:
+    json.dump({"port": 47821, "token": "t" * 32, "pid": 1001, "version": "0.2.0"}, f)
+lg = SE.resolve(alive)
+check(lg.get("legacy") and lg["key"] == "t" * 32 and lg["bridgeVersion"] == "0.2.0",
+      "no session file: bridge 0.2.0's info file is still used")
+with open(legacy, "w") as f:
+    json.dump({"port": 47821, "token": "t" * 32, "pid": 4242}, f)
+check(raises(lambda: SE.resolve(alive), "not running") and not os.path.exists(legacy),
+      "a stale 0.2.0 info file (dead pid) is reported and removed")
+
+# --- 13. 0.6.0: what the bridge is told a request does, and the envelope ------------------------------------------
+check(S.bridge_intent("create_points", {}) == "edit" and S.bridge_intent("list_points", {}) == "read"
+      and S.bridge_intent("execute_python", {}) == "code"
+      and S.bridge_intent("execute_python", {"intent": "query"}) == "query",
+      "bridge_intent: dedicated writes are edit, reads read, python without an intent is code")
+sent = []
+
+
+class FakeSock(object):
+    """Stands in for socket.create_connection: records the request, answers like bridge 0.3.0."""
+    def __init__(self, reply):
+        self.reply = reply
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def settimeout(self, t):
+        pass
+
+    def sendall(self, b):
+        sent.append(json.loads(b.decode("utf-8")))
+
+    def recv(self, n):
+        r, self.reply = self.reply, b""
+        return r
+
+
+write_session(1001, 1)
+reply = (json.dumps({"id": 1, "ok": False, "code": "TBC.PERMISSION_DENIED", "error": "The user has set the AI to "
+                     "Read only"}) + "\n").encode("utf-8")
+with patched(S, pid_alive=alive), patched(S.socket, create_connection=lambda *a, **k: FakeSock(reply)):
+    AN.start_call()
+    try:
+        S.call_bridge("create_layer", {"name": "X"})
+        check(False, "a refusal by the bridge raises")
+    except S.BridgeError as ex:
+        check(ex.code == "TBC.PERMISSION_DENIED" and AN.outcome_of(ex.code, ex.outcome) == "not_started",
+              "a permission refusal keeps its code and counts as not started")
+check(sent[-1]["auth"] == "a" * 64 and sent[-1]["token"] == "a" * 64 and sent[-1]["method"] == "create_layer",
+      "requests carry the session key as auth (and token, for bridge 0.2.0)")
+for n in os.listdir(sdir):
+    os.remove(os.path.join(sdir, n))
+
+# --- 14. 0.6.0: outcomes, failure advice, big answers -----------------------------------------------------------
+AN.start_call()
+check(AN.outcome_of("TBC.ERROR") == "not_started", "nothing that changes the project was sent -> not_started")
+AN.track_write()
+check(AN.outcome_of("TBC.ERROR") == "failed" and AN.outcome_of("TBC.TIMEOUT") == "unknown",
+      "after a change was sent: an error is failed, a timeout unknown")
+check(AN.outcome_of("TBC.PAUSED") == "not_started", "a pause refusal is not_started even after other requests")
+AN.advise("create_layer", {"name": "X"}, "TBC.ERROR", "boom", "failed")
+adv = AN.advise("create_layer", {"name": "X"}, "TBC.ERROR", "boom", "failed")
+check(adv and adv.get("repeat_count") == 2 and "won't help" in adv["note"], "the same failure twice -> a repeat note")
+check(AN.advise("x", {}, "TBC.PERMISSION_DENIED", "no", "not_started") is None, "no advice on a permission refusal")
+check("isn't listening" in AN.advise("x", {}, "TBC.NOT_RUNNING", "no", "not_started")["note"],
+      "TBC not reachable -> ask the user to turn the connection on, don't retry")
+big = {"count": 4000, "points": [{"name": str(i), "easting": 10500.0 + i, "northing": 20500.0,
+                                  "feature_code": "GRID" * 5} for i in range(4000)]}
+cut = AN.fit("list_points", big)
+check(cut.get("truncated") and AN.size_of(cut) < AN.MAX_INLINE_BYTES and cut["answer"]["count"] == 4000
+      and cut["cut_lists"][0]["path"] == "/points" and cut["cut_lists"][0]["total"] == 4000,
+      "a big answer is cut to fit, keeps its small facts and says what was cut")
+pg = AN.page(cut["report"], "/points", 3990, 100)
+check(pg["total"] == 4000 and pg["returned"] == 10 and pg["next_offset"] is None and pg["items"][0]["name"] == "3990",
+      "tbc_report pages the rest of a cut answer")
+check(AN.fit("x", {"a": 1}) == {"a": 1}, "a small answer is sent as it is")
+
+# --- 15. 0.6.0: instructions, release names, lessons about Python's own import lines ----------------------------
+init = S.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+check(len(init["instructions"]) <= S.MAX_INSTRUCTIONS_CHARS < 4096 and init["protocolVersion"] == "2025-11-25",
+      "instructions under 3,900 characters (%d); protocol 2025-11-25 accepted" % len(init["instructions"]))
+check(init["instructions"].split("\n")[1].startswith("FIRST in every chat, read the skill 'working_safely_in_tbc'"),
+      "the instructions' second line sends the AI to the briefing skill")
+check(re.match(r"^\d\d\.\d+(\.\d+)?$", "26.20.1") and ("20" + "26.20.1") == "2026.20.1",
+      "a TBC DisplayVersion with a service pack (26.20.1) is named 2026.20.1")
+os.makedirs(os.path.dirname(K.MEMORY), exist_ok=True)
+with open(K.MEMORY, "a", encoding="utf-8") as f:
+    f.write(json.dumps({"id": 5001, "topic": "import", "tags": ["import", "csv"], "text": "Import lesson"}) + "\n")
+with open(os.path.join(general, "commands", "import.json"), "w") as f:
+    json.dump({"key": "import"}, f)
+code = "import clr\nfrom System import Array\nresult = 1"
+check(not [l for l in K.lessons_relevant_to(code) if l["topic"] == "import"],
+      "Python's own 'import' lines don't bring the Import command's lessons")
+check([l for l in K.lessons_relevant_to("run_command('import')") if l["topic"] == "import"],
+      "code that names the import command still does")
+check(not K.lessons_relevant_to("import failed", min_topics=2)
+      and K.lessons_relevant_to("import of the csv failed", min_topics=2),
+      "an error message needs two of a lesson's topics")
+res = S.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "tbc_report", "arguments": {"action": "page", "report": "nope"}}})
+check(res["isError"] and res["_meta"]["errorCode"] == "TBC.OBJECT_NOT_FOUND" and res["_meta"]["outcome"] == "not_started"
+      and res["content"][0]["text"].startswith("[TBC.OBJECT_NOT_FOUND, outcome: not_started]"),
+      "an error result carries its code and outcome")
 
 shutil.rmtree(work, ignore_errors=True)
 sys.exit(0 if ok else 1)

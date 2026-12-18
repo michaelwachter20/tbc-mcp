@@ -129,6 +129,8 @@ import knowledge as K  # noqa: E402
 import projects as P  # noqa: E402
 import practices as PR  # noqa: E402
 import tbc_help as HELP  # noqa: E402
+import sessions as SESS  # noqa: E402
+import answers as A  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Configuration (read once at startup; see the module docstring for the variables)
@@ -138,13 +140,16 @@ IPY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ipy")
 
 # Reported to the client in the initialize answer (serverInfo)
 SERVER_NAME = "tbc-mcp"
-SERVER_VERSION = "0.5.1"
+SERVER_VERSION = "0.6.0"
+# The bridge macro this server was written with; an older one is told to be updated (bridge_status, advice)
+BRIDGE_EXPECTED = "0.3.0"
 # MCP protocol revisions this server answers with; the first is used when the client asks for one not listed
-SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
+# (2025-11-25 is the newest, as in the MCP SDK Civil 3D MCP uses; nothing used here differs between them)
+SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
-# Where the bridge macro publishes its port, token and TBC's pid (the macro writes Path.GetTempPath() +
-# tbc_mcp_bridge.json, which is the same folder as tempfile.gettempdir() for the same Windows user)
-INFO_FILE = os.environ.get("TBC_MCP_INFO") or os.path.join(tempfile.gettempdir(), "tbc_mcp_bridge.json")
+# Bridge 0.2.0's single info file (bridge 0.3.0 writes per-window session files instead, see sessions.py); only
+# read when no session file exists, so this server still works with an old macro until it is reinstalled
+INFO_FILE = SESS.legacy_info_file()
 # Default socket read timeout for a bridge answer, seconds. Long, because TBC can be slow or busy; a few
 # callers pass shorter timeouts for quick checks.
 TIMEOUT = float(os.environ.get("TBC_MCP_TIMEOUT", "120"))
@@ -175,8 +180,31 @@ class BridgeError(Exception):
     its IronPython traceback), and every refusal of the safety layer (not licensed, CONFIRM NEEDED, popups already
     open, field-order guard, import-record delete, screenshot covered by another window ...). handle() turns it
     into an MCP result with isError=true and the message as text, so the AI can react instead of crashing.
+
+    code: a TBC.* error code (TBC.PERMISSION_DENIED, TBC.SESSION_REQUIRED, TBC.TIMEOUT ...); None lets handle()
+          infer one from the message (infer_code). outcome: not_started / failed / unknown when the raiser knows
+          better than the per-call record (answers.outcome_of).
     """
-    pass
+    def __init__(self, message, code=None, outcome=None):
+        Exception.__init__(self, message)
+        self.code = code
+        self.outcome = outcome
+
+
+def infer_code(msg):
+    """A TBC.* code for a BridgeError raised without one, from its message (the safety layer's refusals)."""
+    m = (msg or "").lower()
+    if m.startswith("timed out"):
+        return "TBC.TIMEOUT"
+    if "not licensed" in m:
+        return "TBC.NOT_LICENSED"
+    if "confirm needed" in m or "confirm=true" in m:
+        return "TBC.CONFIRM_NEEDED"
+    if "no tbc command" in m or "not found" in m or "no such" in m:
+        return "TBC.OBJECT_NOT_FOUND"
+    if "refus" in m or "first close" in m or "is open" in m or "popup" in m:
+        return "TBC.REFUSED"
+    return "TBC.ERROR"
 
 
 # Request ids for the bridge protocol; the bridge echoes them back (each call uses its own connection, so they
@@ -211,53 +239,62 @@ def pid_alive(pid):
 
 
 def read_info():
-    """The bridge info file as a dict ({"port", "token", "pid", "version", "started"}), or None.
+    """The session in use as {"pid", "port", "version", "sessionNumber"}, or None when there is none to use.
 
-    Never raises: a missing, half-written or unreadable file is simply None. utf-8-sig tolerates a BOM. Used where
-    an absent bridge is normal (native_dialogs, view_covered_by_other_app and the watchdog only need TBC's pid);
-    bridge_endpoint() reads the file itself because it must report WHY it could not connect.
+    Never raises: no session, several without a choice, or a crashed TBC are simply None. Used where an absent
+    bridge is normal (native_dialogs and view_covered_by_other_app only need TBC's pid); call_bridge() resolves the
+    session itself because it must report WHY it could not connect.
     """
     try:
-        with open(INFO_FILE, "r", encoding="utf-8-sig") as f:
-            return json.load(f)
-    except Exception:
+        s = SESS.resolve(pid_alive)
+    except SESS.SessionProblem:
         return None
+    return {"pid": s.get("processId"), "port": s.get("port"), "version": s.get("bridgeVersion"),
+            "sessionNumber": s.get("sessionNumber")}
 
 
 def bridge_endpoint():
-    """(port, token) of the running bridge. Raises BridgeError with a user-facing hint when there is none.
+    """The session the next request goes to (sessions.resolve): {"port", "key", "grant", "sessionNumber",
+    "bridgeVersion", "legacy"?}. Raises BridgeError with the session problem's code and its message for the AI.
 
-    Order: TBC_MCP_PORT + TBC_MCP_TOKEN from the environment (manual connection, no pid check), else the info file.
-    If the file names a pid that is no longer alive, TBC crashed or was killed without the macro's ProcessExit
-    clean-up: the stale file is deleted and "TBC is not running" is raised (tests/test_watchdog.py checks this).
-    Side effect: the token is registered with P.add_private so it can never be written into a shared project note.
-    Called on every call_bridge(), so a bridge restarted with a new port/token is found without a server restart.
+    Order: TBC_MCP_PORT + TBC_MCP_TOKEN (manual), the session chosen with tbc_session action=use, the only running
+    session, else bridge 0.2.0's %TEMP% info file (a stale one, from a crashed TBC, is removed). Called on every
+    call_bridge(), so a bridge restarted with a new port and key is found without restarting this server.
+    Side effect: the key is registered with P.add_private so it can never be written into a shared project note.
     """
-    port, token = os.environ.get("TBC_MCP_PORT"), os.environ.get("TBC_MCP_TOKEN")
-    if port and token:
-        P.add_private(token, "the bridge's session token")
-        return int(port), token
     try:
-        with open(INFO_FILE, "r", encoding="utf-8-sig") as f:
-            info = json.load(f)
-        if info.get("pid") and not pid_alive(info["pid"]):
-            # TBC crashed and left the file behind (a normal TBC exit or switching the bridge off deletes it)
-            try:
-                os.remove(INFO_FILE)
-            except OSError:
-                pass
-            raise BridgeError("TBC is not running (it closed or crashed). Start TBC, open a project and click "
-                              "Macros > MCP > 'MCP Bridge'.")
-        P.add_private(info["token"], "the bridge's session token")  # never into shared facts or practices
-        return int(info["port"]), info["token"]
-    except BridgeError:
-        raise
-    except FileNotFoundError:
-        raise BridgeError(
-            "TBC bridge is not running. In Trimble Business Center open a project and click "
-            "Macros > MCP > 'MCP Bridge' to start it (info file not found: %s)." % INFO_FILE)
-    except Exception as ex:
-        raise BridgeError("Could not read bridge info file %s: %s" % (INFO_FILE, ex))
+        s = SESS.resolve(pid_alive)
+    except SESS.SessionProblem as ex:
+        raise BridgeError(str(ex), code=ex.code, outcome="not_started")
+    if s.get("key"):
+        P.add_private(s["key"], "the bridge's session key")  # never into shared facts or practices
+    return s
+
+
+def version_tuple(v):
+    """'0.3.0' -> (0, 3, 0); anything unreadable -> (0,)."""
+    try:
+        return tuple(int(x) for x in str(v).split(".")[:3])
+    except (TypeError, ValueError):
+        return (0,)
+
+
+# Bridge methods that change the project (or start a TBC command): the bridge checks them against the AI
+# permission level set on the ribbon (Edit or higher); every other method only reads
+WRITE_METHODS = {"create_points", "create_linestring", "create_layer", "set_properties", "save_project",
+                 "run_command", "delete_entities"}
+
+
+def bridge_intent(method, params):
+    """What a request does, as the bridge's AI permission check sees it: read, query (code that is always rolled
+    back), edit (a change through a dedicated tool or a TBC command) or code (Python that may change the project)."""
+    if method == "execute_python":
+        return (params or {}).get("intent") or "code"
+    return "edit" if method in WRITE_METHODS else "read"
+
+
+# Error replies of bridge 0.2.0 (no codes) -> the codes bridge 0.3.0 sends
+_LEGACY_ERRORS = (("invalid token", "TBC.AUTH_REQUIRED"), ("unknown method", "TBC.METHOD_NOT_FOUND"))
 
 
 def call_bridge(method, params=None, timeout=None):
@@ -265,63 +302,107 @@ def call_bridge(method, params=None, timeout=None):
 
     method:  name of a bridge handler (h_<method> in tbc_macro/TbcMcpBridge.py), e.g. "ping", "project_info",
              "list_entities", "set_selection", "run_command", "execute_python".
-    params:  dict passed to the handler (default {}).
+    params:  dict passed to the handler (default {}). execute_python's "intent" (read / query / edit / code) tells
+             the bridge what the code does; without one it counts as code that may change the project.
     timeout: seconds to wait for the answer (default TIMEOUT = TBC_MCP_TIMEOUT, 120 s). The connect itself
              always gets a short 5 s (the bridge is on this machine's loopback address).
     Returns the handler's JSON-converted result (execute_python returns {"stdout": ..., "result": ...};
     run_command returns {"queued": true} immediately because the bridge runs commands fire-and-forget).
-    Raises BridgeError: no bridge (see bridge_endpoint), connection refused, timeout (TBC busy or a modal
-    dialog is blocking its UI thread), an empty answer, or ok=false (TBC's error plus the IronPython traceback).
-    Every request carries the session token; the bridge rejects requests with a wrong one ("invalid token").
+    Raises BridgeError with a code: no session (TBC.NOT_RUNNING, TBC.SESSION_REQUIRED, TBC.UNAVAILABLE), connection
+    refused (TBC.CONNECTION_FAILED), timeout (TBC.TIMEOUT: TBC busy or a modal dialog blocking its UI thread), a
+    refusal by the bridge (TBC.AUTH_REQUIRED, TBC.PASSWORD_REQUIRED, TBC.PERMISSION_DENIED, TBC.PAUSED ...), or an
+    error inside TBC (TBC.ERROR, with the IronPython traceback).
+    Envelope (one JSON line): {"id", "auth": <session key>, "token": <the same key, for bridge 0.2.0>,
+    "grant"?: <from tbc_session action=unlock>, "method", "params"}.
     Side effects: whatever the bridge method does in TBC. Inside TBC the work runs on the UI thread at
-    Dispatcher Background priority, so this call waits until TBC's UI thread is free.
+    Dispatcher Background priority, so this call waits until TBC's UI thread is free. A request that can change
+    the project is recorded (answers.track_write) once it is sent, for the outcome of a failed tool call.
     """
-    port, token = bridge_endpoint()
-    req = {"id": next(_ids), "token": token, "method": method, "params": params or {}}
+    s = bridge_endpoint()
+    params = dict(params or {})
+    intent = bridge_intent(method, params)
+    if version_tuple(s.get("bridgeVersion")) < (0, 3, 0) and params.pop("rollback", None):
+        # bridge 0.2.0 can't roll a query back: run it without a transaction, as read scripts always ran there
+        params["transaction"] = False
+    rid = "%s.%d" % (A.request_id() or "tbc", next(_ids))
+    req = {"id": rid, "auth": s["key"], "token": s["key"], "method": method, "params": params}
+    if s.get("grant"):
+        req["grant"] = s["grant"]
+    port = s["port"]
+    sent = False
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
-            s.settimeout(timeout or TIMEOUT)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.settimeout(timeout or TIMEOUT)
             # Protocol: exactly one JSON object per line in each direction (the bridge reads with ReadLine)
-            s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+            sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+            sent = True
+            if intent in ("edit", "code"):
+                A.track_write()
             buf = b""
             # Answers can be large (panel states, entity lists): read until the terminating newline
             while not buf.endswith(b"\n"):
-                chunk = s.recv(65536)
+                chunk = sock.recv(65536)
                 if not chunk:
                     break
                 buf += chunk
     except ConnectionRefusedError:
-        # The info file was found (and its pid is alive) but nothing listens on that port any more
-        raise BridgeError("TBC bridge not reachable on port %d. Is TBC open and the MCP Bridge macro started? "
-                          "(It stops when TBC closes.)" % port)
+        # A session file was found (and its pid is alive) but nothing listens on that port any more
+        raise BridgeError("TBC bridge not reachable on port %d. Is TBC open and its AI connection on? (It stops "
+                          "when TBC closes.)" % port, code="TBC.CONNECTION_FAILED", outcome="not_started")
     except socket.timeout:
         # NOTE: tbc_busy() recognises this message by its "Timed out" prefix and treats it as "TBC is busy"
-        raise BridgeError("Timed out waiting for TBC (it may be busy or showing a dialog).")
+        raise BridgeError("Timed out waiting for TBC (it may be busy or showing a dialog).", code="TBC.TIMEOUT",
+                          outcome="unknown" if sent and intent in ("edit", "code") else "not_started")
+    except OSError as ex:
+        raise BridgeError("Connection to TBC broke: %s" % ex, code="TBC.CONNECTION_LOST",
+                          outcome="unknown" if sent and intent in ("edit", "code") else "not_started")
     if not buf:
-        raise BridgeError("Bridge closed the connection without answering.")
+        raise BridgeError("Bridge closed the connection without answering.", code="TBC.CONNECTION_LOST",
+                          outcome="unknown" if intent in ("edit", "code") else "not_started")
     # A malformed answer raises ValueError here (not BridgeError); handle() still reports it as an isError result
     resp = json.loads(buf.decode("utf-8-sig"))
     if not resp.get("ok"):
         # Errors raised inside TBC come back with the IronPython traceback: pass it on, the AI needs it to fix
         # its execute_python code
         msg = resp.get("error", "unknown error")
+        code = resp.get("code")
+        if not code:
+            code = next((c for t, c in _LEGACY_ERRORS if msg.startswith(t)), "TBC.ERROR")
+        if code == "TBC.PASSWORD_REQUIRED":
+            SESS.forget_grant(s["key"])
+        if code == "TBC.AUTH_REQUIRED" and s.get("legacy"):
+            msg += (" (the bridge's token changed: it was probably restarted. Try again; if it keeps happening, turn "
+                    "the AI connection off and on in TBC.)")
         if resp.get("traceback"):
             msg += "\n\nTraceback (inside TBC):\n" + resp["traceback"]
-        raise BridgeError(msg)
+        raise BridgeError(msg, code=code,
+                          outcome="not_started" if code in A.NOT_STARTED_CODES else None)
     return resp.get("result")
 
 
-def run_ipy(module, action, args, transaction=False):
+# What each inside-TBC module action does, for the bridge's AI permission check (bridge_intent). Anything not
+# listed counts as "edit" (it presses buttons, fills fields or changes the project through a panel).
+IPY_READ_ACTIONS = {
+    "command_ui": {"license", "state", "grid_read", "grid_cell_point", "forms"},
+    "view": {"info", "screen_rect", "screenshot", "set_extents"},
+    "license": {"fingerprint", "profile"},
+    "import_export": {"export_formats", "import_state"},
+    "api": {"search", "type"},
+}
+
+
+def run_ipy(module, action, args, transaction=False, intent=None):
     """Run one of the IronPython helper modules in mcp_server/ipy inside TBC.
     Loaded fresh on every call, so editing them needs no macro reinstall.
 
     module:      file name without .py in mcp_server/ipy: "command_ui" (panel engine: state, fill, click, close,
                  license, close_dialog, grid_*), "view" (info, screenshot, set_extents, screen_rect), "license"
-                 (fingerprint, profile) or "import_export" (import_*, export_*).
+                 (fingerprint, profile), "import_export" (import_*, export_*) or "api" (live API lookup).
     action:      name of the function in that module's dispatch table (its last line maps ACTION -> function).
     args:        dict handed to that function as ARGS (JSON round-trip, so only JSON-able values).
     transaction: passed on to execute_python. False (default) runs the module outside an MCP undo transaction;
                  every caller in this file uses the default.
+    intent:      read or edit for the bridge's AI permission check; default from IPY_READ_ACTIONS.
     Returns the module's `result` (the value of `result` inside execute_python's answer).
     Raises BridgeError like call_bridge (errors inside the module come back with their IronPython traceback).
     How it works: prepends `ACTION = '<action>'` and `ARGS = json.loads('<args>')` to the module's source and
@@ -332,7 +413,9 @@ def run_ipy(module, action, args, transaction=False):
     with open(os.path.join(IPY_DIR, module + ".py"), "r", encoding="utf-8-sig") as f:  # tolerate a BOM
         src = f.read()
     code = "ACTION = %r\nimport json as _j\nARGS = _j.loads(%r)\n" % (action, json.dumps(args or {})) + src
-    return call_bridge("execute_python", {"code": code, "transaction": transaction}).get("result")
+    if intent is None:
+        intent = "read" if action in IPY_READ_ACTIONS.get(module, ()) else "edit"
+    return call_bridge("execute_python", {"code": code, "transaction": transaction, "intent": intent}).get("result")
 
 
 # ---------------------------------------------------------------------------
@@ -464,7 +547,7 @@ def tbc_busy():
             return False  # TBC is waiting for an answer, not computing (see above)
         # 60 s instead of the 120 s default: a slower answer is treated as "busy" and asked again by wait_idle
         return bool(call_bridge("execute_python", {"code": "result = bool(prj.InCalculateLoop) if prj is not None else False",
-                                                   "transaction": False}, timeout=60).get("result"))
+                                                   "transaction": False, "intent": "read"}, timeout=60).get("result"))
     except BridgeError as ex:
         if "Timed out" in str(ex):  # the message call_bridge raises on socket.timeout
             return True  # UI thread busy
@@ -1321,6 +1404,12 @@ def t_skills(a):
         if bad:
             text = ("NOTE: this skill mentions commands that THIS user's TBC license does not include: %s. "
                     "Skills may have been written on a machine with a different license.\n\n" % ", ".join(bad)) + text
+        if a["name"] == BRIEFING_SKILL:
+            # The user's preferences, the suite's practices and the user's own skills (they no longer fit in the
+            # server instructions: Claude Code keeps only their first 4,096 characters)
+            brief = K.knowledge_briefing()
+            if brief:
+                text += "\n\n---\n\n## For this user (for_this_user)\n\n" + brief + "\n"
         return text
     if act in ("save", "append_version_section"):
         try:
@@ -1346,7 +1435,7 @@ def _compile_check(code):
     """
     try:
         call_bridge("execute_python", {"code": "import json as _j\ncompile(_j.loads(%r), '<script>', 'exec')" % json.dumps(code),
-                                       "transaction": False}, timeout=30)
+                                       "transaction": False, "intent": "read"}, timeout=30)
         return "compiled OK in TBC's IronPython"
     except BridgeError as ex:
         # "not running" / "not reachable" match bridge_endpoint's and call_bridge's no-bridge messages
@@ -1397,7 +1486,13 @@ def t_script(a):
         bound = K.bind_args(meta, a.get("args"))
         # The script sees its arguments as the dict `args`, next to execute_python's usual globals
         code = "import json as _j\nargs = _j.loads(%r)\n" % json.dumps(bound) + body
-        r = call_bridge("execute_python", {"code": code, "transaction": meta.get("mode") == "write"})
+        if meta.get("mode") == "write":
+            # A write script is code that changes the project: one undo step, needs the ribbon's "Edit + Python"
+            r = call_bridge_watched("execute_python", {"code": code, "transaction": True, "intent": "code"})
+        else:
+            # A read script runs as a query: inside a transaction that is always rolled back (bridge 0.3.0), so it
+            # can't keep a change even by mistake, and it runs at every AI permission level
+            r = call_bridge("execute_python", {"code": code, "transaction": True, "rollback": True, "intent": "query"})
         r["script"] = meta["name"]
         r["script_version"] = meta.get("script_version", 1)
         r["args"] = bound
@@ -1453,13 +1548,13 @@ def t_delete_entities(a):
     serials = [int(s) for s in a["serials"]]
     if not serials:
         return {"deleted": []}
-    existing = call_bridge("execute_python", {"code": "args = %r\n" % serials + EXISTS_CODE, "transaction": False})["result"]
+    existing = call_bridge("execute_python", {"code": "args = %r\n" % serials + EXISTS_CODE, "transaction": False, "intent": "read"})["result"]
     missing = sorted(set(serials) - set(existing))
     # layers work too: selecting a layer and running TBC's Delete command removes it (verified 2026-10-13)
     if not existing:
         return {"deleted": [], "not_found": missing}
     if not a.get("allow_import_records"):
-        types = call_bridge("execute_python", {"code": "args = %r\n" % existing + IMPORT_RECORD_CODE, "transaction": False})["result"]
+        types = call_bridge("execute_python", {"code": "args = %r\n" % existing + IMPORT_RECORD_CODE, "transaction": False, "intent": "read"})["result"]
         if types:
             # TBC 2026.10: deleting an import's FileProperties record left a broken imported-file entry and the next
             # import failed inside TBC (error report 2026-10-14: ImportCommandViewModel.UpdateFiles NullReference).
@@ -1474,7 +1569,7 @@ def t_delete_entities(a):
     time.sleep(1.0)  # give the queued command a moment to start before checking whether TBC is computing
     wait_idle()
     # Verify instead of trusting the command: which of the objects are still there?
-    left = call_bridge("execute_python", {"code": "args = %r\n" % existing + EXISTS_CODE, "transaction": False})["result"]
+    left = call_bridge("execute_python", {"code": "args = %r\n" % existing + EXISTS_CODE, "transaction": False, "intent": "read"})["result"]
     try:
         call_bridge("set_selection", {"serials": []})  # leave TBC tidy: clear the selection this tool made
     except BridgeError:
@@ -1522,7 +1617,7 @@ def t_get_entity(a):
     if vs and e.get("type", "").endswith("Linestring") and any(v.get("z") is None for v in vs):
         try:
             zs = call_bridge("execute_python", {"code": "args = %r\n" % {"serial": a["serial"], "units": a.get("units", "display")} + LINE_ELEV_CODE,
-                                                "transaction": False})["result"]
+                                                "transaction": False, "intent": "read"})["result"]
             for v, z in zip(vs, zs):
                 if v.get("z") is None and z is not None:
                     v["z"] = z
@@ -1568,7 +1663,7 @@ def t_create_points(a):
     pts = [dict(p) for p in a["points"]]
     units = a.get("units", "display")
     wanted = [str(p["name"]) for p in pts if p.get("name") not in (None, "")]
-    info = call_bridge("execute_python", {"code": "args = %r\n" % wanted + NEXT_ID_CODE, "transaction": False})["result"]
+    info = call_bridge("execute_python", {"code": "args = %r\n" % wanted + NEXT_ID_CODE, "transaction": False, "intent": "read"})["result"]
     if info["taken"] and not a.get("allow_duplicates"):
         raise BridgeError("Point ID(s) already exist: %s. Omit 'name' to get the next free numbers, or pass "
                           "allow_duplicates=true." % info["taken"][:20])
@@ -1582,7 +1677,7 @@ def t_create_points(a):
     if auto and a.get("start_id") and not a.get("allow_duplicates"):
         # Numbers counted up from an explicit start_id can run into existing points (from the highest ID + 1 they
         # can't): check them too, and refuse rather than silently skip, so the numbering stays what was asked for
-        clash = call_bridge("execute_python", {"code": "args = %r\n" % auto + NEXT_ID_CODE, "transaction": False})["result"]["taken"]
+        clash = call_bridge("execute_python", {"code": "args = %r\n" % auto + NEXT_ID_CODE, "transaction": False, "intent": "read"})["result"]["taken"]
         if clash:
             raise BridgeError("Point ID(s) %s already exist (numbering from start_id %s). Pick another start_id, omit it "
                               "to continue after the highest numeric ID (%d), or pass allow_duplicates=true."
@@ -1659,7 +1754,7 @@ def t_help(a):
     if act == "read":
         tid = a.get("topic")
         if not tid and a.get("command"):
-            tid = call_bridge("execute_python", {"code": "args = %r\n" % a["command"] + HELP_TOPIC_CODE, "transaction": False})["result"]
+            tid = call_bridge("execute_python", {"code": "args = %r\n" % a["command"] + HELP_TOPIC_CODE, "transaction": False, "intent": "read"})["result"]
             if not tid:
                 raise BridgeError("Command '%s' has no help topic" % a["command"])
         d = HELP.topic(tid, int(a.get("max_chars", 6000)))
@@ -1998,7 +2093,7 @@ def tbc_version(refresh=False):
     """
     if _ver["value"] and not refresh:
         return _ver["value"]
-    info = call_bridge("execute_python", {"code": VERSION_CODE, "transaction": False}, timeout=30)["result"]
+    info = call_bridge("execute_python", {"code": VERSION_CODE, "transaction": False, "intent": "read"}, timeout=30)["result"]
     release = None
     try:
         import winreg  # Windows-only module: elsewhere the release falls back to the build
@@ -2016,8 +2111,9 @@ def tbc_version(refresh=False):
                     loc = str(winreg.QueryValueEx(sk, "InstallLocation")[0]).rstrip("\\").lower()
                     if name.startswith("Trimble Business Center") and "help" not in name.lower() and loc == folder:
                         dv = str(winreg.QueryValueEx(sk, "DisplayVersion")[0])
-                        # "26.10" -> "2026.10" (two digits, dot, digits); any other format is kept as it is
-                        release = ("20" + dv) if re.match(r"^\d\d\.\d+$", dv) else dv
+                        # "26.10" -> "2026.10", "26.20.1" -> "2026.20.1" (two digits, dot, digits, an optional
+                        # service-pack number); any other format is kept as it is
+                        release = ("20" + dv) if re.match(r"^\d\d\.\d+(\.\d+)?$", dv) else dv
                 except OSError:
                     continue  # entries without DisplayName / InstallLocation are skipped
     except ImportError:
@@ -2039,6 +2135,30 @@ def t_bridge_status(a):
     itself fails (bridge not running: the message tells the user how to start it). Read-only in TBC.
     """
     r = call_bridge("ping", timeout=10)  # short timeout: a status check should answer quickly
+    if isinstance(r, dict) and r.get("authorized") is False:
+        # bridge 0.3.0 answers a request without the right key with a limited ping only
+        raise BridgeError(r.get("note") or "This TBC session only accepts requests that carry its session key.",
+                          code="TBC.AUTH_REQUIRED", outcome="not_started")
+    r["server_version"] = SERVER_VERSION
+    try:
+        s = bridge_endpoint()
+        r["session"] = SESS.public(s)
+        others = [SESS.public(x) for x in SESS.list_sessions(pid_alive) if x["port"] != s["port"]]
+        if others:
+            r["other_sessions"] = others
+    except BridgeError:
+        pass
+    bv = version_tuple(r.get("bridge_version"))
+    if bv < version_tuple(BRIDGE_EXPECTED):
+        r["version_warning"] = (
+            "The bridge macro in TBC is %s and this MCP server is %s (made for bridge %s). Ask the user to install the "
+            "macro that came with this server: close TBC, run install_macro.ps1 (it asks for admin rights), start TBC "
+            "and turn the AI connection on. Until then there is no session key, no AI permission level, no password, "
+            "no TBC MCP ribbon tab and no read-only queries." % (r.get("bridge_version"), SERVER_VERSION, BRIDGE_EXPECTED))
+    elif bv[:2] > version_tuple(BRIDGE_EXPECTED)[:2]:
+        r["version_warning"] = ("The bridge macro in TBC (%s) is newer than this MCP server expects (%s): update the MCP "
+                                "server to the same release and restart the AI app." % (r.get("bridge_version"), BRIDGE_EXPECTED))
+    r["knowledge"] = {"learned": K.USER_ROOT, "shared": K.shared_dir()}
     try:
         v = tbc_version()
         r["tbc"] = dict(v, knowledge_baseline=K.BASELINE_RELEASE,
@@ -2055,6 +2175,80 @@ def t_bridge_status(a):
     except BridgeError as ex:
         r["license"] = {"error": str(ex)[:200]}
     return r
+
+
+def t_session(a):
+    """Tool tbc_session: the TBC windows with the AI connection on (sessions.py), choosing one, unlocking one.
+
+    a: {"action": "list" (default) | "use" | "unlock", "session_number", "password"}.
+    list:   every running session (number, port, TBC pid, bridge version, password required / unlocked, chosen),
+            never a key. use: work in that session from now on (this chat's server only). unlock: send the
+            password the user gave to the session's bridge (method unlock_session); the grant it returns is kept in
+            memory and sent with every later request. The password itself is never kept or logged.
+    Raises BridgeError (TBC.OBJECT_NOT_FOUND, TBC.PASSWORD_WRONG, TBC.PASSWORD_LOCKED ...).
+    """
+    act = a.get("action", "list")
+    if act == "list":
+        ss = SESS.list_sessions(pid_alive)
+        out = {"sessions": [SESS.public(s) for s in ss], "chosen_session": SESS.chosen(),
+               "sessions_folder": SESS.sessions_dir()}
+        if not ss:
+            leg = SESS.legacy_session(pid_alive)
+            if leg and not leg.get("stale"):
+                out["legacy_bridge"] = SESS.public(leg)
+                out["note"] = ("One TBC runs the older bridge macro %s (no sessions, key, permissions or password): it "
+                               "is used as it is. Ask the user to install the new macro." % leg.get("bridgeVersion"))
+            else:
+                out["note"] = ("No TBC window has the AI connection on: ask the user to turn it on (TBC MCP ribbon tab "
+                               "> AI Connection, or Macros > MCP > MCP Bridge).")
+        elif len(ss) > 1 and SESS.chosen() is None:
+            out["note"] = ("Several TBC windows have the AI connection on: ask the user which session number to work "
+                           "in (it is on the TBC MCP ribbon tab), then action=use.")
+        return out
+    if act == "use":
+        if a.get("session_number") is None:
+            raise BridgeError("session_number is required for action=use", code="TBC.INVALID_INPUT")
+        try:
+            s = SESS.use(int(a["session_number"]), pid_alive)
+        except SESS.SessionProblem as ex:
+            raise BridgeError(str(ex), code=ex.code)
+        return {"using": s, "note": "Every TBC call of this chat now goes to session %s." % s["sessionNumber"]}
+    if act == "unlock":
+        pw = a.get("password")
+        if not pw:
+            raise BridgeError("password is required: ask the user for the password set on the TBC MCP ribbon tab.",
+                              code="TBC.INVALID_INPUT")
+        if a.get("session_number") is not None:
+            try:
+                SESS.use(int(a["session_number"]), pid_alive)
+            except SESS.SessionProblem as ex:
+                raise BridgeError(str(ex), code=ex.code)
+        s = bridge_endpoint()
+        r = call_bridge("unlock_session", {"password": pw}, timeout=15)
+        SESS.remember_grant(s["key"], (r or {}).get("grant"))
+        return {"unlocked": True, "session_number": s.get("sessionNumber"),
+                "note": "Unlocked for this chat's server until TBC turns the connection off or the password changes. "
+                        "Don't write the password anywhere."}
+    raise BridgeError("action must be list, use or unlock", code="TBC.INVALID_INPUT")
+
+
+def t_report(a):
+    """Tool tbc_report: big answers kept for an hour (answers.py). list -> the kept answers; page -> one page of
+    one (report, path = JSON pointer such as /points, offset, limit up to 1000). Local only."""
+    act = a.get("action", "list")
+    if act == "list":
+        return {"reports": A.REPORTS.list(),
+                "note": "Answers of 32 KB or more are kept for an hour while this server runs."}
+    if act == "page":
+        if not a.get("report"):
+            raise BridgeError("report is required (from the cut answer, or action=list)", code="TBC.INVALID_INPUT")
+        try:
+            return A.page(a["report"], a.get("path", ""), a.get("offset", 0), a.get("limit", 100))
+        except KeyError as ex:
+            raise BridgeError(str(ex).strip("'\""), code="TBC.OBJECT_NOT_FOUND")
+        except ValueError as ex:
+            raise BridgeError(str(ex), code="TBC.INVALID_INPUT")
+    raise BridgeError("action must be list or page", code="TBC.INVALID_INPUT")
 
 
 def t_preferences(a):
@@ -2097,7 +2291,7 @@ def active_project_path(refresh=False):
     if not refresh and time.time() - _active["at"] < 30:
         return _active["path"]
     try:
-        path = call_bridge("execute_python", {"code": ACTIVE_PATH_CODE, "transaction": False}, timeout=15).get("result")
+        path = call_bridge("execute_python", {"code": ACTIVE_PATH_CODE, "transaction": False, "intent": "read"}, timeout=15).get("result")
     except BridgeError:
         path = None
     remember_active_path(path)
@@ -2154,8 +2348,23 @@ def t_execute_python(a):
     `result` variable} plus "related_lessons" (lessons about TBC command keys named in the code,
     K.lessons_relevant_to) and, first time per project, "project_notes".
     Changes TBC: whatever the code does - the escape hatch, with full SDK access.
+    read_only=true runs the code as a query instead: inside a transaction that is always rolled back (bridge
+    0.3.0), allowed at every AI permission level; otherwise it is code that may change the project, which the
+    ribbon allows only at "Edit + Python".
     """
-    r = call_bridge_watched("execute_python", a)  # code that changes the project can make TBC open a popup
+    if a.get("read_only"):
+        s = bridge_endpoint()
+        if version_tuple(s.get("bridgeVersion")) < (0, 3, 0):
+            raise BridgeError("read_only needs bridge %s or newer (this TBC runs %s, which can't roll the code back). "
+                              "Run it without read_only, or ask the user to install the new macro (install_macro.ps1, "
+                              "then restart TBC)." % (BRIDGE_EXPECTED, s.get("bridgeVersion") or "an older bridge"),
+                              code="TBC.NEEDS_NEWER_BRIDGE")
+        r = call_bridge("execute_python", {"code": a.get("code", ""), "transaction": True, "rollback": True,
+                                           "intent": "query"})
+    else:
+        p = dict(a, intent="code")
+        p.pop("read_only", None)
+        r = call_bridge_watched("execute_python", p)  # code that changes the project can make TBC open a popup
     if isinstance(r, dict):
         lessons = K.lessons_relevant_to(a.get("code", ""))
         if lessons:
@@ -2362,7 +2571,17 @@ def search_docs(query, kind=None, limit=40, detail=False):
     """
     rows = load_docs()
     if not rows:
-        return "No SDK XML docs found in %s (set TBC_SDK_DOCS)." % SDK_DOCS
+        # TBC 2026.20 setups no longer install the Macros SDK: search the running TBC's own API instead (ipy/api.py)
+        try:
+            r = run_ipy("api", "search", {"query": query, "kind": kind, "limit": limit}) or {}
+        except BridgeError as ex:
+            return ("No SDK XML docs found in %s (set TBC_SDK_DOCS), and the live lookup needs TBC with the AI "
+                    "connection on: %s" % (SDK_DOCS, str(ex)[:200]))
+        head = ("%d match(es)%s in the RUNNING TBC's Trimble.* assemblies (live reflection: the Macros SDK docs "
+                "aren't installed at %s, so there are no summaries; %d ids indexed%s)."
+                % (r.get("total", 0), "" if r.get("total", 0) <= limit else ", showing first %d" % limit, SDK_DOCS,
+                   r.get("indexed", 0), ", index built now" if r.get("built") else ""))
+        return head + "\n\n" + "\n".join(r.get("ids") or [])
     try:
         pat = re.compile(query, re.I)
     except re.error:
@@ -2423,8 +2642,28 @@ TOOLS = [
     # name, description, schema, handler(args) -> result, annotations
     # --- Project and data: read tools (all talk to TBC through the bridge) ---
     # bridge_status -> t_bridge_status: ping + TBC release/build + license profile (built on first use)
-    ("bridge_status", "Check whether the TBC bridge macro is running and reachable; also loads (or on first use builds) this user's license profile.",
+    ("bridge_status", "Check whether the TBC bridge macro is running and reachable: the session, the bridge and server "
+     "versions (version_warning when the macro needs updating), the AI permission level the user set on the ribbon, "
+     "the running TBC release and this user's license profile (built on first use).",
      obj({}), t_bridge_status, {"readOnlyHint": True}),
+    # tbc_session -> t_session: the TBC windows with the AI connection on (sessions.py), choose one, unlock one
+    ("tbc_session", "The TBC windows that have the AI connection on (numbered sessions, shown on the TBC MCP ribbon "
+     "tab). action=list: the sessions (never their keys). action=use session_number=N: work in that one from now on - "
+     "when a call says several are on, ASK THE USER which number, don't guess. action=unlock password=...: when a "
+     "call says the session has a password, ask the user for it and unlock once; never write the password anywhere.",
+     obj({"action": {"type": "string", "enum": ["list", "use", "unlock"], "default": "list"},
+          "session_number": {"type": "integer", "minimum": 1, "maximum": 10},
+          "password": {"type": "string", "maxLength": 128}}),
+     t_session, {"readOnlyHint": True, "openWorldHint": False}),
+    # tbc_report -> t_report: page through an answer that was too big to send at once (answers.py)
+    ("tbc_report", "Big answers: an answer over about 48 KB comes back cut (truncated: true, cut_lists says what was "
+     "cut) and is kept for an hour. action=list: the kept answers; action=page report=<id> path=<JSON pointer of a "
+     "list, e.g. /points> offset limit: read the rest.",
+     obj({"action": {"type": "string", "enum": ["list", "page"], "default": "list"},
+          "report": {"type": "string"}, "path": {"type": "string"},
+          "offset": {"type": "integer", "minimum": 0, "default": 0},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}}),
+     t_report, {"readOnlyHint": True, "openWorldHint": False}),
     # project_info -> t_project_info: bridge h_project_info; also caches the .vce path and adds project_notes once
     ("project_info", "Summary of the project open in TBC: name, file, display units, point/layer counts, modified flag. "
      "The first time per project it also returns a short overview of the job's shared project database (project_notes), if any.",
@@ -2849,71 +3088,71 @@ if ALLOW_PYTHON:
         "bridge (helpers: bridge.walk(wv), bridge.summarize(prj,o), bridge.lookup(prj,serial), bridge.factor(prj)). "
         "Coordinates are stored in meters; Point3D X=easting, Y=northing. print() output is returned; assign `result` "
         "to return data. By default runs in one undo-able transaction that rolls back on error. "
+        "read_only=true: a query - the transaction is always rolled back, so nothing is kept (use it to look things "
+        "up; it runs at every AI permission level). Without it the code may change the project, which the user "
+        "allows only at 'Edit + Python' on the TBC MCP ribbon tab. "
         "IronPython 3.4: avoid f-strings; use clr.GetClrType(T) for typeof.",
-        obj({"code": {"type": "string"}, "transaction": {"type": "boolean", "default": True}}, ["code"]),
+        obj({"code": {"type": "string"}, "transaction": {"type": "boolean", "default": True},
+             "read_only": {"type": "boolean", "default": False,
+                           "description": "Run as a query: always rolled back, nothing is kept."}}, ["code"]),
         t_execute_python,
         {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}))
 
 # name -> tool tuple, for tools/call dispatch in handle()
 TOOL_MAP = {t[0]: t for t in TOOLS}
 
-# Server instructions sent to the client in the initialize answer (handle() appends the user's preferences from
-# K.prefs_text() and the suite's practices from PR.practices_text()). This is the AI's first briefing: where to start
-# (working_safely_in_tbc, tbc_license), the workflow, the three kinds of knowledge (how to drive TBC, this job's
-# project database, practices for every job), tidiness, license popups and the add-never-delete rule for TBC
-# versions. Keep it in step with README and working_safely_in_tbc.
-INSTRUCTIONS = (
-    "Tools for Trimble Business Center (TBC) 2026. They talk to a bridge macro running inside TBC; if a call says the "
-    "bridge is not running, ask the user to open TBC and click Macros > MCP Bridge. Coordinates default to the "
-    "project's display units (see project_info). Object identity is the integer 'serial'. Every modifying call is one "
-    "undo step in TBC.\n"
-    "FIRST, once per session: tbc_skills action=read name=working_safely_in_tbc (all operating rules and the user's "
-    "preferences in one place), and tbc_license action=summary (this user's license differs from others'; skills "
-    "may describe commands this license lacks - search results flag them). Never suggest an unlicensed command as "
-    "the way to do something; offer an alternative or tell the user which license feature it needs.\n"
-    "Workflow: (1) tbc_skills action=search for the task first - reuse skills, saved scripts, lessons and remembered "
-    "command panels. (2) Prefer the specific tools or a saved script. (3) For things only a TBC command can do: "
-    "command_ui_open -> read the fields -> command_ui_fill (in the order a user would, then press the button) -> check "
-    "'after' for popups (answer via tbc_dialogs) -> verify with read tools -> command_ui_close. (4) Use "
-    "search_sdk_docs + execute_python for API-level work. (5) Afterwards, keep a knowledge base that grows (add, never "
-    "delete), asking the user first: a standing rule from the user -> tbc_preferences add; a non-obvious gotcha -> "
-    "tbc_memory add (with command=<key> for panel quirks); repeatable code -> tbc_script save; a proven procedure -> "
-    "tbc_skills save; a fact about this job -> tbc_project_notes add; a practice for every job -> tbc_practices add. Ask the user before pressing buttons that commit large or irreversible changes.\n"
-    "THREE KINDS OF KNOWLEDGE, three places (ask the user before adding to any of them): (a) how to drive TBC - "
-    "lessons, skills, scripts, panel notes, preferences (tbc_memory, tbc_skills, tbc_script, tbc_preferences): GENERAL, "
-    "never project names, point IDs, coordinates, dates, layer/surface names or site features; saved on this PC, "
-    "built-ins ship with TBC MCP. (b) Facts about THIS job -> tbc_project_notes: the project database SHARED with Civil "
-    "3D MCP and Project Analyzer, matched to the job by the .vce's folder. Lessons for ONE job (how this job does a "
-    "deliverable, the user's method and decisions for it) are job lessons: Markdown documents in the job's Job Lessons "
-    "folder (tbc_project_notes action=lessons, lesson_read, lesson_write; one document per topic, updated rather than "
-    "added to in pieces). Read the ones that apply before working on the job; save a lesson the user wants kept for this "
-    "job there, not as facts in the database and not in User Knowledge, and don't also make a general lesson or skill "
-    "from it unless the user asks. (c) Engineering or company practice true on "
-    "every job (design and survey standards, naming) -> tbc_practices, shared by the suite and listed below. "
-    "When you start on a project, read its overview (project_info brings a short one; tbc_project_notes "
-    "action=overview for all of it) and follow its facts. Project Analyzer has usually read every document of the job "
-    "into the database: tbc_project_notes action=search finds words and codes (MH-3, 12+50, C-104, RFI 12) in all of "
-    "them, entity gives a person, structure, sheet or RFI with its files, events and story, file opens one document, "
-    "timeline lists events by date. The user's own documents for the job (proposal guidelines, requirements for the building type, standards) are in its User Knowledge folder: the overview lists them, action=read opens one; follow them when they apply. Before relying on an amount, revision or sheet that might be in dispute, check the "
-    "overview's checks_high and mention those that bear on the task. Job folders are usually COPIES of a project from "
-    "elsewhere: when TBC reports a missing or unresolved file (imported file, linked image or data source) or a path "
-    "the user gives doesn't exist, run tbc_project_notes action=locate (path) before saying it's missing, and never "
-    "guess where a file went. REFERENCE ONLY: the job database (tbc_project_notes) is a snapshot of the job's files "
-    "for finding and understanding things - what a file says, where it is, who did what and when. Never use its "
-    "coordinates, elevations, points, stations, dimensions, quantities or text as data to edit or import into a TBC "
-    "project or drawing: take them from the current source file the user names, and if they haven't named one, ask "
-    "which file is current before changing anything. Write facts one per line in the suite's reference formats (2026-10-03, 12+50, MH-3, "
-    "C-104, RFI 12, CO 4, $12,500.00, John Smith (J. Smith)). Never put license details, licensee/company names, "
-    "user-profile paths or tokens in shared facts or practices.\n"
-    "'Here' / 'where I'm looking' = tbc_view action=info center. Leave TBC tidy: close every command panel and pane "
-    "you opened (e.g. Layer Manager: run_command layermanager toggles it) and clear selections you made, unless the "
-    "user wants to see them. Never press buttons on license popups except to back out (tbc_dialogs action=dismiss).\n"
-    "TBC VERSIONS: the knowledge base was verified on TBC 2026.10 (build 44.0.9666); bridge_status reports the running "
-    "release. Skills, lessons, command layouts and scripts carry the release they were verified on. If something no "
-    "longer works on a newer release, ADD knowledge for that release (tbc_skills action=append_version_section, a new "
-    "tbc_memory lesson, tbc_script save overwrite=true which archives the old version) - never delete or rewrite the "
-    "older release's information."
-)
+# Server instructions sent to the client in the initialize answer. Claude Code keeps only the first 4,096
+# characters of a server's instructions, and the old text (5.6 KB, 9.3 KB with the user's preferences and the
+# suite's practices) was cut off: the preferences never reached the AI. So, as in Civil 3D MCP 3.x, this is the core
+# rules only (at most MAX_INSTRUCTIONS_CHARS, checked by tests/test_server_fixes.py), and the user's preferences,
+# the suite's practices and the user's own skills come with the working_safely_in_tbc skill (tbc_skills action=read,
+# "for_this_user", K.knowledge_briefing), which the second line tells the AI to read. Keep it in step with README and
+# working_safely_in_tbc.
+MAX_INSTRUCTIONS_CHARS = 3900
+BRIEFING_SKILL = "working_safely_in_tbc"
+INSTRUCTIONS = "\n".join([
+    "TBC MCP drives the project open in Trimble Business Center (TBC) through a bridge macro inside TBC.",
+    "FIRST in every chat, read the skill '%s' (tbc_skills action=read): it has the full rules and, with it, the "
+    "user's standing preferences, the suite's good practices and the user's own skills. Follow them. Then "
+    "tbc_license action=summary: never suggest a command this license lacks." % BRIEFING_SKILL,
+    "Each TBC window with the AI connection on is a numbered session; when a call says several are on, ask the user "
+    "which session number to work in and call tbc_session action=use. When it says the session has a password, ask "
+    "the user for it and call tbc_session action=unlock once; never write the password anywhere.",
+    "The user sets what you may do on the TBC MCP ribbon tab (AI Permissions). A refusal coded TBC.PERMISSION_DENIED "
+    "or TBC.PAUSED is their decision: don't work around it; say what you would do and ask them. A failed call says "
+    "whether it ran (outcome): after 'unknown', check the project before anything else, never just resend.",
+    "Coordinates are in the project's display units (project_info); objects are identified by the integer 'serial'. "
+    "Every change is one undo step in TBC.",
+    "Workflow: tbc_skills action=search first (skills, saved scripts, lessons, remembered panels); prefer a dedicated "
+    "tool or a saved script; for what only a TBC command can do: command_ui_open, read the fields, command_ui_fill in "
+    "the order a user would, check 'after' for popups (tbc_dialogs), verify with the read tools, command_ui_close. "
+    "execute_python read_only=true looks things up without changing anything. Ask before pressing buttons that commit "
+    "large or irreversible changes. Leave TBC tidy: close the panels and panes you opened.",
+    "Knowledge comes in three kinds; ask the user before saving or changing any of it. (1) How to drive TBC: "
+    "preferences, lessons (tbc_memory), skills, saved scripts. (2) This job: tbc_project_notes, the suite's project "
+    "database (start with action=overview); the job's User Knowledge folder holds the user's own documents for it, and "
+    "its Job Lessons folder the lessons for this job only. (3) Practice true on every job: tbc_practices.",
+    "REFERENCE ONLY: the job database is a snapshot for finding and understanding things. Never use its coordinates, "
+    "elevations, points, stations, dimensions, quantities or text as data to edit or import into a project; take them "
+    "from the current source file the user names, and if they haven't named one, ask which file is current. Never "
+    "import from the suite's shared knowledge folder. When TBC reports a missing file, run tbc_project_notes "
+    "action=locate before saying it's missing.",
+    "Keep lessons, skills, scripts and practices GENERAL: no job names, file names, folders, point IDs, coordinates, "
+    "dates, layer names or site features; those belong in tbc_project_notes.",
+    "Never press buttons on license popups except to back out. Knowledge carries the TBC release it was verified on: "
+    "on another release ADD what differs (tbc_skills action=append_version_section, a new lesson), never delete.",
+])
+
+
+def build_instructions():
+    """INSTRUCTIONS plus one line saying how many preferences, practices and own skills come with the briefing
+    skill (the line is left out when there are none). Never raises: a broken knowledge file gives 0."""
+    counts = K.knowledge_counts()
+    text = INSTRUCTIONS
+    if any(counts.values()):
+        text += ("\nThis user's standing preferences (%d), shared practices (%d) and own skills (%d) come with '%s'."
+                 % (counts.get("preferences", 0), counts.get("practices", 0), counts.get("skills", 0), BRIEFING_SKILL))
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -2946,6 +3185,26 @@ def result_text(value):
     return json.dumps(value, indent=1, ensure_ascii=False)
 
 
+def error_result(name, tool, args, rid, code, message, outcome, t0):
+    """The MCP result of a failed tool call (as Civil 3D MCP's buildToolErrorResult): the message headed by its code
+    and outcome, the outcome's advice when the tool can change the project, then failure advice (answers.advise)
+    as a second text block. _meta carries requestId, errorCode and outcome for clients that read them."""
+    outcome = A.outcome_of(code, outcome)
+    writes = not (tool[4] or {}).get("readOnlyHint")
+    text = "[%s, outcome: %s] %s" % (code, outcome, message)
+    if writes and outcome in A.OUTCOME_TEXT:
+        text += "\n\n" + A.OUTCOME_TEXT[outcome]
+    content = [{"type": "text", "text": text}]
+    advice = A.advise(name, args, code, message, outcome,
+                      lessons_fn=lambda m: K.lessons_relevant_to(m, limit=3, min_topics=2),
+                      server_version=SERVER_VERSION)
+    if advice:
+        content.append({"type": "text", "text": json.dumps(advice, indent=1, ensure_ascii=False)})
+    log("call %s %s failed %.1fs %s %s" % (rid, name, time.time() - t0, code, outcome))
+    return {"content": content, "isError": True,
+            "_meta": {"requestId": rid, "errorCode": code, "outcome": outcome}}
+
+
 def handle(msg):
     """Answer one decoded JSON-RPC message; returns the "result" value (None for notifications).
 
@@ -2970,12 +3229,12 @@ def handle(msg):
         return None
     if method == "initialize":
         pv = params.get("protocolVersion")
-        # Read the preferences on every initialize, so a rule added in one chat reaches the next chat's AI
-        prefs = "\n\n".join(t for t in (K.prefs_text(), PR.practices_text()) if t)
+        # The instructions are the core rules only (under Claude Code's 4,096-character cut); the user's preferences,
+        # practices and own skills come with the working_safely_in_tbc skill (build_instructions)
         return {"protocolVersion": pv if pv in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0],
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-                "instructions": INSTRUCTIONS + ("\n\n" + prefs if prefs else "")}
+                "instructions": build_instructions()}
     if method == "ping":
         return {}
     if method == "tools/list":
@@ -2986,25 +3245,33 @@ def handle(msg):
         t = TOOL_MAP.get(name)
         if t is None:
             raise RpcError(-32602, "Unknown tool: %s" % name)
+        args = params.get("arguments") or {}
+        rid = A.start_call()
+        t0 = time.time()
         try:
             # t[3] = the handler. Tool calls run one at a time on main()'s worker thread, so TBC never gets two
             # requests at once; pings are answered meanwhile by the stdin reader (see main()).
-            value = t[3](params.get("arguments") or {})
+            value = t[3](args)
             # Internal key, not part of the text result: the PNG to attach (tbc_view screenshot)
             img = value.pop("_image_path", None) if isinstance(value, dict) else None
+            # An answer too big to send at once is cut, and kept for tbc_report (answers.fit)
+            value = A.fit(name, value)
             content = [{"type": "text", "text": result_text(value)}]
             if img:
                 import base64
                 with open(img, "rb") as f:
                     content.append({"type": "image", "mimeType": "image/png", "data": base64.b64encode(f.read()).decode("ascii")})
-            return {"content": content, "isError": False}
+            log("call %s %s ok %.1fs" % (rid, name, time.time() - t0))
+            return {"content": content, "isError": False, "_meta": {"requestId": rid}}
         except (BridgeError, K.KnowledgeError) as ex:
             # Expected failures: the message was written for the AI (and often tells it what to do next)
-            return {"content": [{"type": "text", "text": str(ex)}], "isError": True}
+            code = getattr(ex, "code", None) or ("TBC.KNOWLEDGE" if isinstance(ex, K.KnowledgeError) else infer_code(str(ex)))
+            return error_result(name, t, args, rid, code, str(ex), getattr(ex, "outcome", None), t0)
         except Exception as ex:
             # Anything else (KeyError for a missing argument, ValueError, OSError ...): still a tool error, not a
             # protocol error, so the server keeps running and the AI sees what went wrong
-            return {"content": [{"type": "text", "text": "%s: %s" % (type(ex).__name__, ex)}], "isError": True}
+            code = "TBC.INVALID_INPUT" if isinstance(ex, (KeyError, TypeError, ValueError)) else "TBC.ERROR"
+            return error_result(name, t, args, rid, code, "%s: %s" % (type(ex).__name__, ex), None, t0)
     if method in ("resources/list", "prompts/list"):
         return {method.split("/")[0]: []}  # {"resources": []} / {"prompts": []}
     raise RpcError(-32601, "Method not found: %s" % method)
@@ -3020,28 +3287,46 @@ class RpcError(Exception):
         self.code = code
 
 
+def tbc_pids():
+    """Pids of the TBC processes that have the AI connection on: every session file's, plus bridge 0.2.0's info file
+    (read as it is: a stale one is left for bridge_endpoint to report and remove)."""
+    pids = set(s["processId"] for s in SESS.list_sessions(pid_alive))
+    try:
+        with open(INFO_FILE, "r", encoding="utf-8-sig") as f:
+            pid = json.load(f).get("pid")
+        if pid:
+            pids.add(pid)
+    except Exception:
+        pass
+    return pids
+
+
 def watch_tbc(poll=2.0):
-    """Exit this MCP server once the TBC process it was bridging to has gone away (closed or crashed).
+    """Exit this MCP server once every TBC process it has seen has gone away (closed or crashed).
     Waits patiently until TBC has been seen at least once, so starting the server before TBC is fine.
 
     poll: seconds between checks (2 s; tests/test_watchdog.py expects an exit within 10 s of TBC dying).
-    Runs forever on the daemon thread started by main(). Each pass reads the info file: a live pid there is
-    remembered as "TBC seen". Once a remembered pid is no longer alive, it deletes the info file if it still
-    names that pid (a crashed TBC cannot delete it itself) and ends the whole process with os._exit(0)
-    (sys.exit in a thread would only end the thread, and the main thread is blocked reading stdin).
-    A bridge merely switched off (info file deleted) while TBC keeps running does not end the server.
+    Runs forever on the daemon thread started by main(). Each pass collects the pids of the TBC windows with the AI
+    connection on (session files, or bridge 0.2.0's info file) and remembers the live ones as "seen". Once TBC was
+    seen and none of the seen pids is alive any more, it deletes the legacy info file if it names one of them (a
+    crashed TBC cannot delete it itself; bridge 0.3.0's session files are left for the next bridge to clean up) and
+    ends the whole process with os._exit(0) (sys.exit in a thread would only end the thread, and the main thread is
+    blocked reading stdin). A connection merely switched off while TBC keeps running does not end the server, and
+    with two TBC windows on, closing one doesn't either.
     """
-    import time  # (already imported at module level; harmless)
-    seen_pid = None
+    seen = set()
     while True:
         time.sleep(poll)
-        info = read_info()
-        pid = info.get("pid") if info else None
-        if pid and pid_alive(pid):
-            seen_pid = pid  # follows a TBC restart too: the newest live pid is the one watched
-        elif seen_pid and not pid_alive(seen_pid):
-            log("TBC (pid %s) has exited; shutting down MCP server." % seen_pid)
-            if info and info.get("pid") == seen_pid:
+        seen |= set(p for p in tbc_pids() if pid_alive(p))
+        if seen and not any(pid_alive(p) for p in seen):
+            log("TBC (pid %s) has exited; shutting down MCP server." % ", ".join(str(p) for p in sorted(seen)))
+            info = None
+            try:
+                with open(INFO_FILE, "r", encoding="utf-8-sig") as f:
+                    info = json.load(f)
+            except Exception:
+                pass
+            if info and info.get("pid") in seen:
                 try:
                     os.remove(INFO_FILE)
                 except OSError:
@@ -3063,12 +3348,21 @@ def respond(msg):
         send({"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": str(ex)}})
 
 
+# Request ids the client cancelled (notifications/cancelled) before their turn came: they are skipped, unanswered,
+# as the MCP spec says. A call already running in TBC can't be stopped (TBC works on its UI thread).
+_cancelled = set()
+
+
 def _work(q):
     """Worker-thread body: answer queued requests one at a time, in arrival order, until the None sentinel."""
     while True:
         msg = q.get()
         if msg is None:
             return
+        if msg.get("id") in _cancelled:
+            _cancelled.discard(msg.get("id"))
+            log("request %s was cancelled before it started: skipped" % msg.get("id"))
+            continue
         respond(msg)
 
 
@@ -3096,7 +3390,7 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     except Exception:
         pass  # streams without reconfigure() are used as they are
-    log("started; bridge info file:", INFO_FILE)
+    log("started %s; sessions: %s (legacy bridge file: %s)" % (SERVER_VERSION, SESS.sessions_dir(), INFO_FILE))
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -3110,6 +3404,11 @@ def main():
             # Valid JSON but not a request object (e.g. a JSON-RPC batch array, which MCP doesn't use): answer
             # "Invalid Request" instead of failing in handle() and again in the error handler (that crashed the server)
             send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected a JSON object"}})
+            continue
+        if msg.get("method") == "notifications/cancelled":
+            rid = (msg.get("params") or {}).get("requestId")
+            if rid is not None:
+                _cancelled.add(rid)
             continue
         if msg.get("method") == "ping" or msg.get("id") is None:
             respond(msg)  # pings never touch TBC and notifications need no answer: no need to queue them

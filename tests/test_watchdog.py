@@ -30,7 +30,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 server = os.path.join(here, "..", "mcp_server", "tbc_mcp_server.py")
 # a test-only info file, so the real %TEMP%\tbc_mcp_bridge.json is never read or deleted
 info = os.path.join(tempfile.gettempdir(), "tbc_mcp_watchdog_test.json")
-env = dict(os.environ, TBC_MCP_INFO=info)
+env = dict(os.environ, TBC_MCP_INFO=info, TBC_MCP_SESSIONS_DIR=os.path.join(tempfile.gettempdir(), "tbc_mcp_watchdog_no_sessions"))
 ok = True
 
 

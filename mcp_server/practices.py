@@ -14,7 +14,7 @@ Rules kept here: practice-N ids are never reused (removing sets "retired"); one 
 before adding; TBC changes only entries whose source is "tbc"; fields TBC doesn't know are kept; the file is re-read
 right before every write and written atomically (temp file in the same folder, then rename), UTF-8 without BOM, LF,
 2-space indent; a file that doesn't parse is never rewritten. Each change holds practices.json.lock (knowledge.file_lock,
-so two servers never lose each other's change), keeps the last 3 versions as practices.json.bak1..3, and retries the
+so two servers never lose each other's change), keeps the last 3 versions in practices.backups\\ (Civil 3D MCP's naming), and retries the
 rename while Windows holds the file. The current practices are shown to the AI at the start of a session, next to the
 user's preferences (practices_text).
 
@@ -60,7 +60,7 @@ def _load():
 
 def _save(data):
     """Write atomically: a temp file in the same folder, then rename over the target (retried while Windows holds
-    it), the previous version kept as practices.json.bak1 (.bak1..3). UTF-8 without BOM, LF, 2-space indent (the
+    it), the previous version kept in practices.backups\\ (the newest 3). UTF-8 without BOM, LF, 2-space indent (the
     layout JavaScript's JSON.stringify(x, null, 2) writes). Call under K.file_lock(path())."""
     p = path()
     os.makedirs(os.path.dirname(p), exist_ok=True)

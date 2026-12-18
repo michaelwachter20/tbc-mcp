@@ -238,7 +238,7 @@ P.add_note("A fact from the session", "Session Job", None)
 print("done")
 '''
 env = dict(os.environ, PROJECT_KNOWLEDGE_DIR=session_shared, PYTHONDONTWRITEBYTECODE="1",
-           TBC_MCP_INFO=os.path.join(work, "no_bridge.json"), TBC_MCP_EXIT_WITH_TBC="0")
+           TBC_MCP_INFO=os.path.join(work, "no_bridge.json"), TBC_MCP_EXIT_WITH_TBC="0", TBC_MCP_SESSIONS_DIR=os.path.join(work, "no_sessions"))
 env.pop("TBC_MCP_KNOWLEDGE_DIR")
 status = lambda: subprocess.run([git, "status", "--porcelain", "--untracked-files=all"], cwd=repo, capture_output=True, text=True).stdout if git else None
 repo_before, kb_before = status(), snapshot(os.path.join(repo, "knowledge"))

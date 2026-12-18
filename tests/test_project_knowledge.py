@@ -22,7 +22,7 @@ What it checks
     - User Knowledge with long paths and unreadable files; search, read and file without the zstandard package
     - TBC MCP installed alone (an empty shared folder): every action answers
     - knowledge files: lock files (a dead holder's taken over), concurrent lessons from threads and processes, a bad
-      lessons.jsonl line, temp-file sweep, .bak1..3 of preferences and practices
+      lessons.jsonl line, temp-file sweep, the last 3 versions of preferences and practices (<stem>.backups)
     - the once-per-job overview attached to the first result of a session
     - tbc_practices on practices.json: list, search, add, update, remove, ownership, unknown fields, file format
     - the server over stdio: instructions, tool list and descriptions, calls without TBC
@@ -31,7 +31,7 @@ How to run
     py -3.12 tests\\test_project_knowledge.py
 PASS/FAIL per check; exit code 0 when all pass, else 1.
 """
-import hashlib, json, os, shutil, site, sqlite3, subprocess, sys, tempfile
+import hashlib, json, os, re, shutil, site, sqlite3, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
 repo = os.path.normpath(os.path.join(here, ".."))
@@ -973,13 +973,21 @@ with open(K.MEMORY, "ab") as f:
 added = K.add_lesson("A lesson after a torn line")
 check(added["text"] in [l["text"] for l in K.list_lessons()], "a lesson added after a torn last line is still read")
 gone = K.delete_lesson(added["id"])
-check(gone == {"deleted": added["id"]} and os.path.isfile(K.MEMORY + ".bak1"), "rewriting lessons keeps the old file as .bak1")
+def _backups(path):
+    """The backups keep_backup made of `path` (<stem>.backups folder, Civil 3D MCP's naming), oldest first."""
+    d = K.backup_dir(path)
+    return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+
+check(gone == {"deleted": added["id"]} and _backups(K.MEMORY) and _backups(K.MEMORY)[-1].startswith("lessons ")
+      and _backups(K.MEMORY)[-1].endswith(".jsonl"), "rewriting lessons keeps the old file in lessons.backups")
 for n in range(5):
     K.update_pref(K.add_pref("Use numeric point IDs for new points")["id"], "Use numeric point IDs for new points (%d)" % n)
-check(sorted(n for n in os.listdir(K.USER_ROOT) if n.startswith("preferences.json.bak")) ==
-      ["preferences.json.bak1", "preferences.json.bak2", "preferences.json.bak3"], "preferences keep their last 3 versions")
-check(os.path.isfile(practices_path + ".bak1") and not [n for n in os.listdir(shared) if n.endswith(".lock")],
-      "practices keep a .bak, no lock file is left behind")
+pb = _backups(K.PREFS)
+check(len(pb) == 3 and all(re.match(r"^preferences \d{4}-\d\d-\d\d \d{6}(_\d\d)?\.json$", n) for n in pb),
+      "preferences keep their last 3 versions in preferences.backups: %s" % pb)
+check(_backups(practices_path) and not [n for n in os.listdir(shared) if n.endswith(".lock")],
+      "practices keep a backup in practices.backups, no lock file is left behind")
 old_tmp = os.path.join(K.USER_ROOT, "commands", ".x.json.123.456.tmp")
 new_tmp = os.path.join(K.USER_ROOT, ".preferences.json.123.789.tmp")
 os.makedirs(os.path.dirname(old_tmp), exist_ok=True)
@@ -994,7 +1002,7 @@ K.LOCK_WAIT = 5.0
 
 # --- 18. the server, over stdio, without TBC ------------------------------------------------------------------
 K.add_pref("Use numeric point IDs for new points")
-env = dict(os.environ, TBC_MCP_INFO=os.path.join(work, "no_bridge.json"), TBC_MCP_EXIT_WITH_TBC="0", PYTHONDONTWRITEBYTECODE="1")
+env = dict(os.environ, TBC_MCP_INFO=os.path.join(work, "no_bridge.json"), TBC_MCP_EXIT_WITH_TBC="0", TBC_MCP_SESSIONS_DIR=os.path.join(work, "no_sessions"), PYTHONDONTWRITEBYTECODE="1")
 p = subprocess.Popen([sys.executable, server], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                      env=env, text=True, encoding="utf-8")
 
@@ -1015,12 +1023,18 @@ def call(i, name, args):
 
 init = rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
 ins = init["instructions"]
-check(init["serverInfo"]["version"] == "0.5.1", "server version 0.5.1")
+check(init["serverInfo"]["version"] == "0.6.0", "server version 0.6.0")
+check(len(ins) <= 3900, "instructions fit under Claude Code's 4,096-character cut (%d)" % len(ins))
 check("REFERENCE ONLY" in ins and "which file is current" in ins,
       "instructions say the job database is for reference only and to ask for the current file")
-check("THREE KINDS OF KNOWLEDGE" in ins and "tbc_practices" in ins and "tbc_project_notes" in ins, "instructions explain the three kinds of knowledge")
-check("Use numeric point IDs for new points" in ins and "GOOD PRACTICES" in ins and "[practice-1] Storm pipe minimum slope" in ins,
-      "instructions carry the user's preferences and the suite's practices")
+check("three kinds" in ins and "tbc_practices" in ins and "tbc_project_notes" in ins, "instructions explain the three kinds of knowledge")
+check("Use numeric point IDs for new points" not in ins and "come with 'working_safely_in_tbc'" in ins,
+      "the preferences no longer ride in the instructions; a line says they come with working_safely_in_tbc")
+_brief = rpc(90, "tools/call", {"name": "tbc_skills", "arguments": {"action": "read", "name": "working_safely_in_tbc"}})
+_brief = _brief["content"][0]["text"]
+check("for_this_user" in _brief and "Use numeric point IDs for new points" in _brief
+      and "[practice-1] Storm pipe minimum slope" in _brief,
+      "reading working_safely_in_tbc brings the user's preferences and the suite's practices")
 tools = {t["name"]: t for t in rpc(2, "tools/list", {})["tools"]}
 check("tbc_project_notes" in tools and "tbc_practices" in tools, "tbc_project_notes and tbc_practices are listed (%d tools)" % len(tools))
 check(set(tools["tbc_project_notes"]["inputSchema"]["properties"]["action"]["enum"]) ==

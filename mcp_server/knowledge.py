@@ -1,4 +1,4 @@
-﻿# Written for and verified on Trimble Business Center 2026.10 (build 44.0.9666.28609). For a newer release, ADD handling for it and keep the 2026.10 behaviour (see README > TBC versions).
+# Written for and verified on Trimble Business Center 2026.10 (build 44.0.9666.28609). For a newer release, ADD handling for it and keep the 2026.10 behaviour (see README > TBC versions).
 """
 TBC MCP's software know-how: how to drive TBC (modelled on civil3d-mcp-unified's skills + saved scripts, plus a
 memory of lessons learned and auto-recorded command panel layouts).
@@ -28,9 +28,12 @@ writes; lessons surface by topic.
 
 Two AI chats (two servers) may write the same files at once, so every read-modify-write and every append holds a lock
 file <target>.lock (file_lock: created exclusively, holding the pid; a dead holder's or a minute-old lock is taken
-over); a file is replaced with retries (an antivirus or the indexer may hold it a moment); preferences.json and
-lessons.jsonl keep their last 3 versions as <name>.bak1..3 before a rewrite; temp files a crashed write left behind
-are swept after an hour; a lessons.jsonl line that can't be read is skipped (and counted), never fatal.
+over); a file is replaced with retries (an antivirus or the indexer may hold it a moment); preferences.json,
+lessons.jsonl (and practices.json, practices.py) keep their last 3 versions before a rewrite, as Civil 3D MCP does:
+<folder>\\<stem>.backups\\<stem> YYYY-MM-DD HHMMSS<ext> (until 0.6.0 they were <name>.bak1..3 next to the file; those
+are left where they are); a skill is copied to skills\\_archive\\<name>.<stamp>.<reason>.skill.md before it is
+replaced or a release section is added; temp files a crashed write left behind are swept after an hour; a
+lessons.jsonl line that can't be read is skipped (and counted), never fatal.
 
 TBC VERSIONS: everything here records the TBC release it was verified on (baseline: 2026.10, build 44.0.9666).
 When a newer TBC behaves differently, knowledge is ADDED for that release and never deleted:
@@ -199,7 +202,7 @@ LOCK_WAIT = 5.0          # seconds to wait for another server's lock before sayi
 LOCK_STALE = 60          # a lock older than this is taken over (its holder hung or crashed)
 REPLACE_TRIES = 6        # os.replace attempts while Windows (antivirus, indexer) holds the target
 TMP_MAX_AGE = 3600       # seconds after which a temp file of a crashed write is swept away
-BACKUPS_KEPT = 3         # <name>.bak1 (newest) .. .bak3 kept before preferences or lessons are rewritten
+BACKUPS_KEPT = 3         # newest copies kept in <stem>.backups\ before preferences, lessons or practices are rewritten
 _TMP = re.compile(r"^\..+\.\d+\.\d+\.tmp$")   # the temp names _write and practices._save use
 _held = threading.local()  # the locks this thread holds (file_lock is re-entrant within one thread)
 _swept = [False]
@@ -322,19 +325,40 @@ def replace(tmp, path):
             time.sleep(0.05 * (attempt + 1))
 
 
+def backup_dir(path):
+    """<folder>\\<stem>.backups for a file (preferences.json -> preferences.backups), as Civil 3D MCP names it."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return os.path.join(os.path.dirname(path), stem + ".backups")
+
+
 def keep_backup(path, keep=BACKUPS_KEPT):
-    """Before a file is rewritten: its current version becomes <path>.bak1 (.bak1 -> .bak2 ... the oldest beyond
-    `keep` dropped). Nothing happens when the file doesn't exist; a backup that can't be made never stops the write."""
+    """Before a file is rewritten: copy its current version to <folder>\\<stem>.backups\\<stem> YYYY-MM-DD
+    HHMMSS<ext> (Civil 3D MCP's atomicFiles.keepBackup naming, so the suite's two MCPs back up the shared
+    practices.json the same way) and keep the newest `keep` (by name: the stamp sorts by time; a second rewrite in
+    the same second gets "_02", "_03" ...). Nothing happens when the file doesn't exist; a backup that can't be made
+    never stops the write. Returns the backup's path or None."""
     if not os.path.isfile(path):
-        return
+        return None
     try:
-        for n in range(keep, 1, -1):
-            older = "%s.bak%d" % (path, n - 1)
-            if os.path.exists(older):
-                os.replace(older, "%s.bak%d" % (path, n))
-        shutil.copy2(path, path + ".bak1")
+        d = backup_dir(path)
+        os.makedirs(d, exist_ok=True)
+        stem, ext = os.path.splitext(os.path.basename(path))
+        stamp = time.strftime("%Y-%m-%d %H%M%S")
+        dst = os.path.join(d, "%s %s%s" % (stem, stamp, ext))
+        n = 2
+        while os.path.exists(dst):  # several rewrites in one second each keep their copy; "_02" sorts after "."
+            dst = os.path.join(d, "%s %s_%02d%s" % (stem, stamp, n, ext))
+            n += 1
+        shutil.copy2(path, dst)
+        mine = sorted(n for n in os.listdir(d) if n.startswith(stem + " ") and n.endswith(ext))
+        for old in mine[:-keep] if keep > 0 else []:
+            try:
+                os.remove(os.path.join(d, old))
+            except OSError:
+                pass
+        return dst
     except OSError:
-        pass
+        return None
 
 
 def sweep_temp_files(root=None, max_age=None):
@@ -537,7 +561,8 @@ def _skills():
     out, names, files = [], set(), set()
     for root in _layers("skills"):
         found = []
-        for dp, _, fns in os.walk(root):
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if d != "_archive"]  # earlier versions of skills, kept but never listed
             found.extend(os.path.join(dp, fn) for fn in fns if fn.endswith(".skill.md"))
         layer = []
         for p in sorted(found):
@@ -618,8 +643,29 @@ def _save_skill(name, category, description, body, requires_write, parameters, o
           "requires_write: " + ("true" if requires_write else "false"),
           "parameters: " + json.dumps(parameters or []), "tbc_versions: " + json.dumps([rel]),
           "updated: " + _now(), "---", "", "> " + VERSION_RULE % (rel, rel), ""]
+    archived = archive_skill(path, "replaced") if existing and is_learned(existing) else None
     _write(path, "\n".join(fm) + body.strip() + "\n")
-    return {"saved": path, "tbc_version": rel}
+    r = {"saved": path, "tbc_version": rel}
+    if archived:
+        r["previous_version_archived"] = archived
+    return r
+
+
+def archive_skill(path, reason):
+    """Copy a learned skill to <learned>\\skills\\_archive\\<name>.<stamp>.<reason>.skill.md before it is replaced
+    (add, never delete; Civil 3D MCP's skills\\_archive naming). Returns the copy's path, or None when there is
+    nothing to keep or the copy fails (a failed copy never blocks the save)."""
+    if not os.path.isfile(path) or not is_learned(path):
+        return None
+    try:
+        os.makedirs(os.path.join(SKILLS, "_archive"), exist_ok=True)
+        name = os.path.basename(path)[:-len(".skill.md")]
+        dst = os.path.join(SKILLS, "_archive", "%s.%s.%s.skill.md" % (name, time.strftime("%Y%m%dT%H%M%S"),
+                                                                       re.sub(r"[^A-Za-z0-9._-]", "_", reason)))
+        shutil.copy2(path, dst)
+        return dst
+    except OSError:
+        return None
 
 
 def append_version_section(name, body, release=None):
@@ -653,8 +699,12 @@ def _append_section(name, p, target, body, release):
         else:
             text = re.sub(r"^(name: .*)$", r"\1\ntbc_versions: " + json.dumps(versions).replace("\\", "\\\\"), text, count=1, flags=re.M)
     text = text.rstrip("\n") + "\n\n## TBC %s (added %s)\n\n%s\n" % (rel, _now()[:10], body.strip())
+    archived = archive_skill(target, "before-" + rel)
     _write(target, text)
-    return {"appended": "TBC " + rel, "skill": name, "tbc_versions": versions, "saved": target}
+    r = {"appended": "TBC " + rel, "skill": name, "tbc_versions": versions, "saved": target}
+    if archived:
+        r["previous_version_archived"] = archived
+    return r
 
 
 # ---------------------------------------------------------------------------
@@ -943,14 +993,30 @@ def list_lessons(topic=None):
     return ls
 
 
-def lessons_relevant_to(text, limit=6):
+# Python's own import lines ("import clr", "from System import ...") name no TBC command: the word "import" in them
+# used to bring every lesson about TBC's Import command back with each execute_python call
+_PY_IMPORT_LINE = re.compile(r"^[ \t]*(?:from[ \t]+\S+[ \t]+)?import[ \t].*$", re.M)
+
+
+def lessons_relevant_to(text, limit=6, min_topics=1):
     """Lessons about a TBC command named in the given text (e.g. code about to run in TBC), so known pitfalls
     surface where they matter (as civil3d-mcp-unified does with its lessons' topics). Only topics that are command
-    keys count: broad topics and tags (import, all, survey ...) would match almost any code."""
-    words = set(re.findall(r"[a-z0-9_]+", (text or "").lower()))
+    keys count: broad topics and tags (import, all, survey ...) would match almost any code. Python import lines
+    are left out first. Matches are whole words.
+
+    min_topics: 1 for code; 2 for an error message (civil3d-mcp-unified's failure advice): then the lesson's
+    command topic and at least one of its tags must both appear, so one common word doesn't pull in a lesson."""
+    text = text or ""
+    if min_topics <= 1:  # code: its import lines are Python's, not TBC's Import command (an error message is prose)
+        text = _PY_IMPORT_LINE.sub(" ", text)
+    words = set(re.findall(r"[a-z0-9_]+", text.lower()))
     out = []
     for l in _lessons():
         topic = (l.get("topic") or "").lower()
+        if min_topics > 1 and topic in words and _cmd_file(topic):
+            tags = set(str(t).lower() for t in (l.get("tags") or []) if len(str(t)) >= 3) - {topic}
+            if 1 + len(tags & words) < min_topics:
+                continue
         if topic in words and _cmd_file(topic):
             rec = {"id": l["id"], "topic": l.get("topic"), "text": l["text"], "tbc_version": l.get("tbc_version", BASELINE_RELEASE)}
             if rec["tbc_version"] != current_release():
@@ -1189,6 +1255,94 @@ def prefs_text():
         return ""
     return "USER PREFERENCES (standing rules from the user - always follow them):\n" + "\n".join(
         "- [%s] %s" % (p.get("topic", "general"), p.get("text", "")) for p in ps)
+
+
+# Caps for the briefing (as civil3d-mcp-unified's knowledgeBriefing.ts): a long list says where the rest is
+MAX_PREFERENCES_CHARS = 8000
+MAX_PRACTICES_CHARS = 6000
+
+
+def own_skills():
+    """The user's own skills (learned layer): [{name, description, overrides_built_in}]."""
+    # A learned skill hides the built-in one of the same name in _skills(), so the flag comes from the built-in folder
+    names = set()
+    for _, _, files in os.walk(os.path.join(BUILTIN_ROOT, "skills")):
+        names.update(f[:-len(".skill.md")] for f in files if f.endswith(".skill.md"))
+    return [{"name": info["name"], "description": info.get("description") or "",
+             "overrides_built_in": info["name"] in names}
+            for p, info, _ in _skills() if is_learned(p)]
+
+
+def knowledge_counts():
+    """{preferences, practices, skills (own)}: counts for the server instructions' one line. Never raises."""
+    out = {"preferences": 0, "practices": 0, "skills": 0}
+    try:
+        out["preferences"] = len(list_prefs())
+    except Exception:
+        pass
+    try:
+        import practices as _PR  # lazy: practices.py imports this module
+        out["practices"] = len(_PR.current())
+    except Exception:
+        pass
+    try:
+        out["skills"] = len(own_skills())
+    except Exception:
+        pass
+    return out
+
+
+def knowledge_briefing():
+    """What comes with working_safely_in_tbc as "for_this_user": the user's standing preferences, the suite's
+    good practices and the user's own skills, then where TBC's know-how lives. Blocks joined by blank lines, each
+    left out when empty; every read is guarded, so a broken file never fails the skill read. These used to be
+    appended to the server instructions, which Claude Code cuts at 4,096 characters."""
+    blocks = []
+    try:
+        ps = list_prefs()
+        if ps:
+            lines, used = [], 0
+            for p in ps:
+                line = "- [%s] %s" % (p.get("topic", "general"), p.get("text", ""))
+                if used + len(line) > MAX_PREFERENCES_CHARS:
+                    lines.append("[...more: tbc_preferences action=list]")
+                    break
+                lines.append(line)
+                used += len(line) + 1
+            blocks.append("The user's standing preferences (follow them):\n" + "\n".join(lines))
+    except Exception:
+        pass
+    try:
+        import practices as _PR
+        items = _PR.current()
+        if items:
+            lines, used = [], 0
+            for e in items:
+                line = "- [%s] %s" % (e.get("id"), e.get("practice", ""))
+                if used + len(line) > MAX_PRACTICES_CHARS:
+                    lines.append("[...more: tbc_practices action=list]")
+                    break
+                lines.append(line)
+                used += len(line) + 1
+            blocks.append("Good practices shared by the suite (apply them on every job unless the job's facts say "
+                          "otherwise):\n" + "\n".join(lines))
+    except Exception:
+        pass
+    try:
+        sk = own_skills()
+        if sk:
+            blocks.append("The user's own skills (check these first): " + "; ".join(
+                "%s%s: %s" % (s["name"], " (improved built-in)" if s["overrides_built_in"] else "", s["description"])
+                for s in sk))
+    except Exception:
+        pass
+    try:
+        n = len(_lessons())
+        blocks.append("TBC know-how: %s (learned on this PC) and the built-ins shipped with TBC MCP (%d lessons; the "
+                      "ones about a command come with its panel and with code that names it)." % (USER_ROOT, n))
+    except Exception:
+        pass
+    return "\n\n".join(blocks)
 
 
 # ---------------------------------------------------------------------------
