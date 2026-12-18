@@ -25,8 +25,8 @@ flowchart LR
 
 | Piece | Runs in | Role |
 |---|---|---|
-| **MCP server** (`mcp_server/tbc_mcp_server.py`) | CPython 3.12, a process the AI client starts | Speaks MCP over stdio, holds the 39 tools, the safety layer and the AI's instructions; talks to the bridge |
-| **Bridge macro** (`tbc_macro/TbcMcpBridge.py`) | IronPython 3.4 inside TBC | A TBC macro: the ribbon button (Macros > MCP > MCP Bridge) starts a token-protected socket server on 127.0.0.1 and runs requests on TBC's UI thread |
+| **MCP server** (`mcp_server/tbc_mcp_server.py`, `sessions.py`, `answers.py`) | CPython 3.12, a process the AI client starts | Speaks MCP over stdio, holds the 41 tools, the safety layer and the AI's instructions; finds the TBC session and talks to its bridge; outcomes, failure advice, big answers |
+| **Bridge macro** (`tbc_macro/TbcMcpBridge.py`) | IronPython 3.4 inside TBC | A TBC macro and its **TBC MCP** ribbon tab: AI Connection starts a key-protected socket server on 127.0.0.1 (one numbered session per TBC window), AI Permissions and an optional password limit what the AI may do; requests run on TBC's UI thread |
 | **Inside-TBC modules** (`mcp_server/ipy/*.py`) | IronPython 3.4 inside TBC, sent per call | Larger pieces of TBC-side logic: the panel engine (`command_ui.py`), Plan View (`view.py`), license profile (`license.py`), Import/Export panes (`import_export.py`) |
 | **TBC know-how** (`mcp_server/knowledge.py`, `knowledge/` + the learned folder) | CPython | How to drive TBC: skills, saved scripts, lessons, recorded panel layouts, the user's preferences. Built-ins committed with the repo (read only); what is learned goes to `<shared>\tbc` |
 | **Project database** (`mcp_server/projects.py`, `project-db.sql`) | CPython | Everything about one job: one SQLite database per job, filled by Project Analyzer, read and added to by Civil 3D MCP and TBC MCP |
@@ -38,6 +38,9 @@ flowchart LR
 | Path | What it is |
 |---|---|
 | `mcp_server/tbc_mcp_server.py` | The server. Sections in file order: config from env vars; bridge client (`bridge_endpoint`, `call_bridge`, `run_ipy`); safety layer and command-panel tools; knowledge and object tools; help; Import/Export; license profile and TBC release detection; shared project knowledge; SDK doc search; the `TOOLS` table and `INSTRUCTIONS`; JSON-RPC loop (`handle`, `main`, `watch_tbc`) |
+| `mcp_server/sessions.py` | The server's side of the bridge's session files: list the running sessions, choose one (`tbc_session`), unlock grants; falls back to bridge 0.2.0's `%TEMP%` info file |
+| `mcp_server/answers.py` | Outcome of a failed call (not_started / failed / unknown), failure advice, cutting answers over 48 KB and keeping them for `tbc_report` |
+| `mcp_server/ipy/api.py` | Live API lookup inside TBC: the types and members of the loaded Trimble.* assemblies (search_sdk_docs when the Macros SDK isn't installed) |
 | `mcp_server/ipy/command_ui.py` | Panel engine: reads and fills TBC command panels, popups and docked panes (WinForms and WPF), clicks buttons, reads and edits grids |
 | `mcp_server/ipy/view.py` | Active Plan View: visible extents, screen rectangle, screenshot, zoom |
 | `mcp_server/ipy/license.py` | License fingerprint and profile (features, dates, which commands are licensed) |
@@ -73,41 +76,72 @@ Using `command_ui_fill` as the example:
    order rules).
 4. It calls `run_ipy("command_ui", "fill", args)`. `run_ipy` reads `mcp_server/ipy/command_ui.py`, puts
    `ACTION = "fill"` and `ARGS = {...}` in front of it, and sends the whole text with `call_bridge("execute_python")`.
-5. `call_bridge` finds the bridge through the info file (`bridge_endpoint`): port, token and TBC's process id. A dead
-   process id means TBC crashed, so the stale file is removed and the call fails with a clear message. Otherwise it
-   opens a TCP connection to 127.0.0.1, sends `{id, token, method, params}` as one line and reads one line back.
-6. The bridge checks the token, then runs `h_execute_python` on TBC's UI thread through `Dispatcher.Invoke` at
-   Background priority, so TBC's own work comes first. The code's `result` variable and its printed output go back
-   as `{id, ok: true, result}`, or `{id, ok: false, error, traceback}`.
+5. `call_bridge` finds the session (`bridge_endpoint` -> `sessions.resolve`): the session files the bridge writes in
+   `%LOCALAPPDATA%\TBC-MCP\sessions` (one per TBC window with the AI connection on: port, key, TBC's pid), the one
+   chosen with `tbc_session action=use` when several are on (otherwise `TBC.SESSION_REQUIRED`, nothing sent), else
+   bridge 0.2.0's `%TEMP%\tbc_mcp_bridge.json`. A dead pid is skipped (a crashed TBC). It says what the request does
+   for the bridge's permission check (`bridge_intent`: read, query, edit or code; `run_ipy` takes it from
+   `IPY_READ_ACTIONS`), opens a TCP connection to 127.0.0.1, sends `{id, auth: <key>, token: <key>, grant?, method,
+   params}` as one line and reads one line back. A request that can change the project is recorded once sent
+   (`answers.track_write`), for the outcome of a failed call.
+6. The bridge checks the key, the password grant and the AI permission level (`TBC.AUTH_REQUIRED`,
+   `TBC.PASSWORD_REQUIRED`, `TBC.PERMISSION_DENIED`, `TBC.PAUSED`: nothing runs), then runs `h_execute_python` on
+   TBC's UI thread through `Dispatcher.Invoke` at Background priority, so TBC's own work comes first; the pause and
+   level are checked again when its turn comes. The code's `result` variable and its printed output go back as
+   `{id, ok: true, result}`, or `{id, ok: false, code, error, traceback}`.
 7. Back in the server: a short settle pause (`FILL_SETTLE_S`, 0.8 s), then, when a button was pressed, `ui_after()`
    reports what happened (popups, field messages, the open command).
-8. `handle()` wraps the result as an MCP text block (plus an image block when the result carries `_image_path`, as
-   screenshots do). `BridgeError` and `KnowledgeError` become tool errors (`isError: true`) whose message tells
-   the AI what to do; they don't become JSON-RPC errors.
+8. `handle()` cuts an answer over 48 KB to fit (`answers.fit`: lists halved, `cut_lists`, the whole answer kept an
+   hour for `tbc_report`) and wraps it as an MCP text block (plus an image block when the result carries
+   `_image_path`, as screenshots do), with `_meta.requestId`. `BridgeError` and `KnowledgeError` become tool errors
+   (`isError: true`, `error_result`): the message headed by its `TBC.*` code and outcome (not_started / failed /
+   unknown), the outcome's advice for a tool that can change the project, and failure advice (TBC not listening, the
+   same call failing again, lessons with two of their topics in the message); `_meta` carries `errorCode` and
+   `outcome`. They don't become JSON-RPC errors. A request the client cancelled before its turn is skipped.
 
 Simple tools skip step 4: `list_points`, `create_layer` and the like call a bridge handler directly
 (`call_bridge("list_points", args)`).
 
 ## 4. The bridge (inside TBC)
 
-- **Starting and stopping.** `install_macro.ps1` installs the macro; TBC shows it as Macros > MCP > MCP Bridge. Each
-  click toggles the bridge. The button's image is a green (running) or red (stopped) dot drawn in code; a 2 s
-  WinForms timer keeps it matched to whether the socket is really listening. The light is reset to red when TBC's
-  main window starts closing, before TBC saves its ribbon layout.
-- **Discovery.** On start the bridge picks the first free port from 47821 (trying the next 9), makes a fresh token
-  (a GUID) and writes `%TEMP%\tbc_mcp_bridge.json` with `{port, token, pid, version, started}`. The file is removed
-  on stop and on a normal TBC exit. Its log is `%TEMP%\tbc_mcp_bridge.log`.
-- **Protocol.** One JSON object per line, UTF-8. Only methods with an `h_<name>` handler can be called, and only
-  with the right token.
+- **Starting and stopping.** `install_macro.ps1` installs the macro (admin: `C:\ProgramData\Trimble\MacroCommands3`
+  isn't writable for users); TBC shows it as Macros > MCP > MCP Bridge, and once TBC is idle the macro adds the
+  **TBC MCP** ribbon tab (`_build_tab`). The tab's groups are Infragistics `ControlContainerTool`s hosting WinForms
+  panels: TBC treats a click on an ordinary ribbon tool as one of its own commands ("Command 'X' is not available"),
+  so the buttons, toggles, labels and password box are plain WinForms controls. **AI Connection** (or the Macros
+  button) toggles the connection; a 2 s WinForms timer keeps the lights and texts matched to the real state. When
+  TBC's main window starts closing, the light is set to OFF and the tab removed, before TBC saves its ribbon layout.
+- **Sessions and keys** (as Civil 3D MCP's `SessionAccess.cs`). Turning the connection on binds the first free port
+  of 47821-47830 exclusively (session number = port - 47820), makes a 64-hex random key and writes
+  `%LOCALAPPDATA%\TBC-MCP\sessions\<pid>.json` `{protocol, sessionNumber, host, port, processId, key, startedAtUtc,
+  bridgeVersion, tbcBuild, keyRequired, passwordRequired}` atomically; files of dead processes (or of a pid now used
+  by another program) are removed first, and bridge 0.2.0's `%TEMP%` file too. Turning it off or a normal TBC exit
+  deletes the file. Log: `%LOCALAPPDATA%\TBC-MCP\bridge.log`.
+- **AI Permissions** (`Permissions`, as `AiPermissions.cs`): Read only / Edit / Edit + Python and Pause, saved in
+  `%LOCALAPPDATA%\TBC-MCP\ai-permissions.json` (no file = Edit + Python, a damaged one = Read only). Each request's
+  intent (`_intent`): read and query pass at every level, edit (the write handlers, `run_command`, the panel
+  engine's presses) needs Edit, code (Python that may change the project) needs Edit + Python; Pause lets only
+  `ping` and `unlock_session` through. Checked when the request arrives and again on the UI thread.
+- **Password** (`Password`, as `SessionPassword.cs`): DPAPI CurrentUser with fixed entropy in
+  `%LOCALAPPDATA%\TBC-MCP\connection-password.dat`; an unreadable file fails closed; `unlock_session` hands out a
+  grant (32 random bytes) sent with later requests; 5 wrong tries lock unlocking for a minute; setting, clearing or
+  turning the connection off revokes every grant.
+- **Protocol.** ONE request per connection: a line of at most 1 MiB, within 30 s, strict UTF-8; one reply line, then
+  the connection is closed. Only methods with an `h_<name>` handler can be called. Errors carry a `TBC.*` code. A
+  ping without the key gets `{pong, authorized: false, session_number, port, password_required, note}`. A reply that
+  can't be written because the caller has gone is remembered (`finished_after_caller_left`, the last 5, in ping).
 - **Threading.** An accept thread plus one thread per connection read requests; each request is run on TBC's UI
   thread with `Dispatcher.Invoke` (synchronous: the connection thread waits). `run_command` is the exception: it is
   queued with `BeginInvoke` and answered at once with `{queued: true}`, because a command can open a modal panel.
-- **Handlers.** `ping`, `project_info`, `list_entities`, `get_entity`, `list_points`, `list_layers`,
+- **Handlers.** `ping` (health: versions, session, AI permissions, password, the request running now, the macro
+  file's SHA-256), `unlock_session`, `project_info`, `list_entities`, `get_entity`, `list_points`, `list_layers`,
   `list_surfaces`, `surface_elevation`, `get_selection`, `set_selection`, `list_commands`, `run_command`,
   `create_points`, `create_linestring`, `create_layer`, `set_properties`, `delete_entities` (refuses: raw removal
   from containers crashed TBC; the MCP tool deletes with TBC's Delete command), `save_project`, `execute_python`.
   Writing handlers run as one undo step
-  (`transact()`); `execute_python` does too when `transaction=true`, and rolls back on an exception.
+  (`transact()`); `execute_python` does too when `transaction=true`, and rolls back on an exception; with
+  `rollback=true` (a query: `execute_python read_only=true`, saved read scripts) its transaction is never committed,
+  so nothing it changed is kept and no undo step is added.
 - **Units.** TBC stores coordinates in meters; handlers convert to the project's display units unless asked for
   meters.
 
@@ -148,7 +182,13 @@ All in `tbc_mcp_server.py` unless noted. New code that runs commands should go t
 | Imports need `confirm=true` | `t_import` |
 | Screenshots of TBC only | `view_covered_by_other_app` (5x5 sample of the view) |
 | Private data never shared | `projects.add_private` (bridge token, license fingerprint), `projects.check_private_text` (facts, practices, know-how) |
-| Server exits when TBC dies | `watch_tbc` |
+| Server exits when TBC dies (every TBC it has seen) | `watch_tbc`, `tbc_pids` |
+| Only this user's MCP server can drive TBC: a random key per session, in the user's profile | bridge `BridgeServer`, `sessions.py` |
+| The user decides what the AI may do (Read only / Edit / Edit + Python, Pause), checked inside TBC | bridge `Permissions`, `bridge_intent` |
+| Optional password, 5 tries then a minute's lock | bridge `Password`, `t_session` |
+| Every failed call says whether it ran (outcome) and gets advice | `error_result`, `answers.py` |
+| Answers never flood the AI's context (48 KB, rest paged) | `answers.fit`, `t_report` |
+| Instructions fit Claude Code's 4,096-character limit (at most 3,900) | `INSTRUCTIONS`, `build_instructions`, test |
 
 ## 7. TBC know-how (`knowledge.py`, `knowledge/`, the learned folder)
 
@@ -163,7 +203,7 @@ Two layers with the same layout:
 
 | File | Holds | Tool |
 |---|---|---|
-| `preferences.json` | The user's standing rules, appended to the server's instructions (`prefs_text`) | `tbc_preferences` |
+| `preferences.json` | The user's standing rules, sent with the `working_safely_in_tbc` skill (`knowledge_briefing`, "for_this_user") | `tbc_preferences` |
 | `skills/<category>/<name>.skill.md` | Verified procedures: frontmatter (`name`, `category`, `description`, `tbc_versions` ...) and markdown | `tbc_skills` |
 | `scripts/<name>.py` | Saved IronPython scripts with a JSON `tbc-script` header; old versions in `scripts/_archive/` (learned folder) | `tbc_script` |
 | `memory/lessons.jsonl` | One lesson per line `{id, ts, topic, tags, text, tbc_version}` | `tbc_memory` |
@@ -243,12 +283,14 @@ on the PC). In short:
 - **Practices.** `practices.py` reads and writes `practices.json` by the contract's file rules: `practice-N` ids
   never reused, removing sets `retired`, duplicate check, only `source: "tbc"` entries changed, unknown fields kept,
   re-read before writing, atomic UTF-8 (no BOM, LF, 2-space indent) writes, a file that doesn't parse is never
-  rewritten. `practices_text()` is appended to the server's instructions next to the preferences.
+  rewritten. The current practices come with `working_safely_in_tbc` next to the preferences (`knowledge_briefing`); the server
+  instructions only say how many there are (they were cut off by Claude Code's 4,096-character limit).
 
 ## 9. Configuration, files written, logs
 
 Environment variables are listed in the README's Configuration table and at the top of `tbc_mcp_server.py`.
-Files written outside the repo: the bridge info file and log in `%TEMP%`, license profiles in
+Files written outside the repo: the bridge's session files, AI permissions, password and log in `%LOCALAPPDATA%\TBC-MCP`
+(bridge 0.2.0 wrote its info file and log in `%TEMP%`), license profiles in
 `%LOCALAPPDATA%\TBC-MCP\license`, screenshots in `%TEMP%\tbc_mcp_view.png`, learned know-how (including
 `memory/tbc_errors.log`) in `<shared>\tbc`, and project databases and `practices.json` in the shared folder.
 Inside the repo: only the live suites' `tests/*_results.json` (git-ignored).
@@ -303,6 +345,19 @@ Fixed:
   `tbc_help.py` lost its unused `html.parser` class.
 - **Docs:** `TBC_MCP_INFO` was described as moving the bridge's info file. It only tells the server where to look
   (for tests with a stand-in bridge); the macro always writes to `%TEMP%`.
+
+Added in 0.6.0, from Civil 3D MCP 3.x (checked live on TBC 2026.20.1 with the new bridge loaded beside the
+installed one, on its own port and folders: key, permission levels, pause, password, rolled-back queries; the ribbon
+tab's controls built and clicked in code):
+
+- **Server:** sessions and keys (`sessions.py`, `tbc_session`), outcomes and failure advice (`answers.py`), big
+  answers cut and paged (`tbc_report`), instructions under 3,900 characters with the briefing in
+  `working_safely_in_tbc`, MCP protocol 2025-11-25, cancelled requests skipped, request ids in the log, the TBC
+  release `26.20.1` named `2026.20.1`, `search_sdk_docs` falling back to live reflection (`ipy/api.py`), Python's own
+  `import` lines no longer matching the Import command's lessons, backups in `<stem>.backups` and skills archived in
+  `skills\_archive`.
+- **Bridge 0.3.0:** session files and keys, AI Permissions and Pause, the optional password, one request per
+  connection with size, time and UTF-8 limits, the TBC MCP ribbon tab, rolled-back queries, health in ping.
 
 Still open (left as they are, with the reason):
 

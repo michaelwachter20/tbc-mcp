@@ -24,15 +24,17 @@ AI client --stdio JSON-RPC--> mcp_server/tbc_mcp_server.py --TCP 127.0.0.1 + ses
 | Path | What |
 |---|---|
 | `mcp_server/tbc_mcp_server.py` | The MCP server: bridge client, safety layer, every tool handler (`t_*`), the `TOOLS` table, the server `INSTRUCTIONS` |
+| `mcp_server/sessions.py` | Which TBC window to talk to: the bridge's session files in `%LOCALAPPDATA%\TBC-MCP\sessions`, the chosen session, unlock grants (`tbc_session`); bridge 0.2.0's `%TEMP%` file as a fallback |
+| `mcp_server/answers.py` | Outcome of a failed call (not_started / failed / unknown), failure advice, big answers cut to 48 KB and kept for `tbc_report` |
 | `mcp_server/ipy/command_ui.py` | Panel engine, run inside TBC: reads and fills command panels, popups, panes and grids like a user |
-| `mcp_server/ipy/{license,view,import_export}.py` | Inside-TBC helpers: license profile, Plan View info and screenshots, Import/Export panes |
+| `mcp_server/ipy/{license,view,import_export,api}.py` | Inside-TBC helpers: license profile, Plan View info and screenshots, Import/Export panes, live API lookup (search_sdk_docs without the Macros SDK) |
 | `mcp_server/knowledge.py` | TBC know-how: built-ins in `knowledge\` (committed, read only) merged with what is learned at runtime in `TBC_MCP_KNOWLEDGE_DIR` / `<shared>\tbc` (outside the repo); skills, scripts, lessons, panel layouts, preferences, the job-data guard, the shared folder (`shared_root`) |
 | `mcp_server/projects.py` | The suite's project database, one SQLite file per job in `<shared>\projects\`, each job's User Knowledge folder `<shared>\projects\<slug>\User Knowledge\`, and its Job Lessons folder `<shared>\projects\<slug>\Job Lessons\` (lessons for one job, Markdown, shared with Civil 3D MCP) (`tbc_project_notes`) |
 | `mcp_server/office_text.py` | Text of .docx, .xlsx and .pptx with the standard library only (user knowledge Project Analyzer hasn't read) |
 | `mcp_server/practices.py` | The suite's good practices, `<shared>\practices.json` (`tbc_practices`) |
 | `mcp_server/project-db.sql` | Copy of Project Analyzer's `schema/project-db.sql` (byte for byte; a test compares them) |
 | `mcp_server/tbc_help.py` | Offline reader for TBC's installed HTML help |
-| `tbc_macro/TbcMcpBridge.py` | The bridge macro inside TBC: socket server, info file, ribbon button with its status light, request handlers |
+| `tbc_macro/TbcMcpBridge.py` | The bridge macro inside TBC: socket server, session file and key, AI Permissions, optional password, the TBC MCP ribbon tab (and the Macros button with its status light), request handlers |
 | `knowledge/` | The built-in know-how itself (data, not code); nothing writes here at runtime |
 | `tests/` | Offline tests, live suites that drive a real TBC, and `dev/` probes |
 | `tests/fixtures/` | Copies of Project Analyzer's `schema/fixture.db` and `fixture-practices.json` (a made-up job) |
@@ -66,7 +68,8 @@ py -3.12 tests\test_watchdog.py
 `tests\` (the `*_tests.py` suites, `tab_survey.py`, `cad_tab_survey.py`, `test_mcp_stdio.py`, `test_v2_e2e.py`,
 `tests\dev\`) drives a live TBC or TBC's IronPython: don't run them in an automated session.
 
-With TBC open and the MCP Bridge switched on (green), the live suites exercise real commands on throwaway
+With TBC open and the AI connection switched on (green; TBC MCP ribbon tab or Macros > MCP > MCP Bridge, at the
+**Edit + Python** permission level), the live suites exercise real commands on throwaway
 objects and clean up after themselves, e.g. `py -3.12 tests\linework_tests.py`; results go to
 `tests\<suite>_results.json` (git-ignored). Each file's docstring says what it needs, what it changes and how
 to run it.
@@ -103,6 +106,17 @@ to run it.
    `tbc_preferences`); facts about one job -> `projects.py` (`tbc_project_notes`); practice true on every job ->
    `practices.py` (`tbc_practices`). Keep the server `INSTRUCTIONS`, tool descriptions and
    `knowledge\skills\basics\working_safely_in_tbc.skill.md` saying the same.
+9. **Instructions stay under 3,900 characters** (`MAX_INSTRUCTIONS_CHARS`; Claude Code keeps only the first 4,096, a
+   test checks). Anything longer goes into `working_safely_in_tbc`, whose read also brings the user's preferences,
+   the practices and their own skills (`knowledge.knowledge_briefing`).
+10. **Say what a request does.** The bridge enforces the AI permission level the user set on the ribbon from each
+   request's intent (`bridge_intent`): a new bridge method that changes the project goes in `WRITE_METHODS` in BOTH
+   `tbc_mcp_server.py` and the macro; an inside-TBC action that only reads goes in `IPY_READ_ACTIONS`; internal
+   `execute_python` snippets pass `"intent": "read"` when they only read. Errors carry a `TBC.*` code
+   (`BridgeError(message, code=...)`) so the AI gets the right outcome and advice.
+11. **The macro and the server are released together** (`BRIDGE_EXPECTED`; bridge_status warns on a mismatch). The
+   bridge's ribbon tab uses WinForms controls hosted in Infragistics `ControlContainerTool`s: TBC runs a click on an
+   ordinary ribbon tool as one of its own commands and shows "Command 'X' is not available".
 
 ## How this fits the suite
 

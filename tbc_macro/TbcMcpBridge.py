@@ -1,6 +1,6 @@
 # Written for and verified on Trimble Business Center 2026.10 (build 44.0.9666.28609). For a newer release, ADD handling for it and keep the 2026.10 behaviour (see README > TBC versions).
 """
-TBC MCP Bridge macro.
+TBC MCP Bridge macro (bridge 0.3.0).
 
 Runs inside Trimble Business Center (IronPython 3.4) and exposes the open
 project over a localhost TCP socket so an external MCP server
@@ -10,53 +10,82 @@ server does to TBC ends up as a request handled here.
 
 NOTE: keep this file IronPython 3.4 compatible (no f-strings, no annotations).
 
+Since 0.3.0 it follows Civil 3D MCP 3.x (civil3d-mcp-unified: SessionAccess.cs,
+AiPermissions.cs, SessionPassword.cs, McpRibbon.cs), so both MCPs of the suite
+keep the user in control the same way.
+
 Install and start
 -----------------
 - install_macro.ps1 (needs admin) copies this file to
-  C:\\ProgramData\\Trimble\\MacroCommands3\\MCP, creates the MCP.dict macro
-  cache there and lets normal users write that folder. After a TBC restart the
-  macro appears as Macros > MCP > "MCP Bridge".
+  C:\\ProgramData\\Trimble\\MacroCommands3\\MCP and creates the MCP.dict macro
+  cache there. After a TBC restart the macro appears as Macros > MCP >
+  "MCP Bridge", and a "TBC MCP" ribbon tab is added once TBC is idle.
 - TBC calls Setup() when it registers the macro (ribbon caption, tooltip,
-  icon) and Execute() each time the button is clicked.
-- Click once to start the bridge, click again to stop it. If the bridge died
-  on its own, the next click starts a fresh one instead of only stopping.
+  icon; schedules the tab) and Execute() each time the Macros button is
+  clicked. The connection is OFF every time TBC starts.
+
+The TBC MCP ribbon tab (built in code in TBC's Infragistics ribbon)
+--------------------------------------------------------------------
+  AI Connection        AI Connection: ON/OFF (green/red light), the line
+                       "Session N - port P" (and "AI active HH:MM" after a
+                       request), Details (what it is doing), About (version,
+                       maintainer, MIT licence)
+  AI Permissions       "AI may: <level>" / "AI: paused", Read only / Edit /
+                       Edit + Python, Pause AI / Resume AI
+  Password (optional)  a box (type, Enter), "Password: none/....", Show/Hide,
+                       Clear
+The tab is removed when TBC's main window starts closing, before TBC saves its
+ribbon layout, and rebuilt at the next start.
+
+Sessions, key, password, permissions
+------------------------------------
+- Turning the connection on binds the first free loopback port of 47821-47830
+  (exclusively; session number = port - 47820, so up to 10 TBC windows), makes a
+  random 64-hex key and writes %LOCALAPPDATA%\\TBC-MCP\\sessions\\<pid>.json
+  {protocol, sessionNumber, host, port, processId, key, startedAtUtc,
+  bridgeVersion, tbcBuild, keyRequired, passwordRequired}. Turning it off (or
+  TBC exiting) deletes it; files of dead processes are removed at the next
+  start. Only the Windows user can read their %LOCALAPPDATA%; a program running
+  as that user still could, so these are guardrails, not a security boundary.
+- AI Permissions (%LOCALAPPDATA%\\TBC-MCP\\ai-permissions.json; no file = Edit +
+  Python, a damaged one = Read only): each request says what it does (_intent):
+  read, query (Python that is always rolled back), edit (the dedicated write
+  methods, run_command, and the panel engine's button presses) or code (Python
+  that may change the project). Read only allows read and query; Edit adds edit;
+  Edit + Python allows everything. Pause refuses everything but ping and
+  unlock_session. Checked when the request arrives and again when its turn on
+  the UI thread comes. The user's own clicks are never limited.
+- Password (%LOCALAPPDATA%\\TBC-MCP\\connection-password.dat, DPAPI CurrentUser):
+  with one set, requests need the grant unlock_session hands out; 5 wrong tries
+  lock unlocking for a minute; any change, Clear or turning off revokes grants.
 
 Wire protocol (one JSON object per line, UTF-8 without BOM, over 127.0.0.1)
 ---------------------------------------------------------------------------
-  request : {"id": 1, "token": "...", "method": "ping", "params": {}}
-  response: {"id": 1, "ok": true, "result": ...}
-            {"id": 1, "ok": false, "error": "...", "traceback": "..."}
-- "method" names a TbcHandlers.h_<method> function; "params" is passed to it
-  as a dict ({} when missing or null).
-- "token" must equal this session's token or the reply is
-  {"ok": false, "error": "invalid token"} and nothing runs.
-- Unknown methods reply "unknown method: <name>". Exceptions inside a handler
-  reply ok=false with "Type: message" and the IronPython traceback.
-- A connection may carry several request lines; each gets one reply line.
-  The MCP server's call_bridge() opens one connection per request.
-
-Connection info file
---------------------
-%TEMP%\\tbc_mcp_bridge.json (System.IO.Path.GetTempPath()) holds
-  {"port": 47821, "token": "<32 hex chars>", "pid": <TBC process id>,
-   "version": BRIDGE_VERSION, "started": "<ISO 8601 local time>"}
-The server's bridge_endpoint() reads it; the token is a fresh GUID on every
-start, so only processes that can read this user's %TEMP% can connect. The
-pid lets the server notice a crashed TBC (stale file) and its watch_tbc()
-watchdog exit when TBC goes away. The file is deleted when the bridge stops
-or TBC exits normally. A log of bridge events goes to %TEMP%\\tbc_mcp_bridge.log.
+  request : {"id": "...", "auth": "<session key>", "grant"?: "...",
+             "method": "ping", "params": {}}       ("token" is accepted for "auth")
+  response: {"id": ..., "ok": true, "result": ...}
+            {"id": ..., "ok": false, "code": "TBC.<CODE>", "error": "...", "traceback"?: "..."}
+- ONE request per connection: the line (at most 1 MiB, within 30 s, strict
+  UTF-8) is answered and the connection closed.
+- Without the key: ping answers {pong, authorized: false, session_number, port,
+  password_required, note}; anything else TBC.AUTH_REQUIRED.
+- Codes: TBC.AUTH_REQUIRED, TBC.PASSWORD_REQUIRED, TBC.PASSWORD_WRONG,
+  TBC.PASSWORD_LOCKED, TBC.PAUSED, TBC.PERMISSION_DENIED, TBC.METHOD_NOT_FOUND,
+  TBC.INVALID_REQUEST, TBC.INVALID_INPUT, TBC.ERROR (an exception inside TBC,
+  with the IronPython traceback).
+- A reply that can't be written because the caller has gone is remembered:
+  ping's finished_after_caller_left (the last 5).
 
 Threading
 ---------
-- Execute() runs on TBC's UI thread; it captures Dispatcher.CurrentDispatcher
-  (the UI dispatcher) for the server.
+- Execute() and the ribbon run on TBC's UI thread; the UI dispatcher is captured
+  for the server.
 - One background accept thread takes connections; each connection gets its
-  own background thread that reads lines and writes replies.
+  own background thread that reads the line and writes the reply.
 - The TBC model must not be touched from those socket threads, so every
   handler call is marshalled onto the UI thread with Dispatcher.Invoke at
   DispatcherPriority.Background (runs when TBC's UI thread has nothing more
-  important to do, so it does not cut into TBC's own redraw work). Invoke is
-  synchronous: the socket thread waits for the result.
+  important to do). Invoke is synchronous: the socket thread waits.
 - Handlers marked @async_ui (only run_command) are queued with BeginInvoke and
   answered at once with {"queued": true}: TBC commands may open panels or
   modal dialogs that would otherwise block the reply.
@@ -66,7 +95,11 @@ Threading
 Handlers (TbcHandlers.h_*; lengths/coordinates in display units unless
 params "units" == "meters"; TBC stores everything in meters internally)
 -------------------------------------------------------------------------
-  ping              -> {pong, bridge_version, in_tbc, import_errors}
+  ping              -> health: {pong, authorized, bridge_version, in_tbc,
+                    import_errors, session_number, port, password_required,
+                    ai_permissions, tbc_build, bridge_file_sha256, current,
+                    finished_after_caller_left, last_activity, answered}
+  unlock_session    password -> {unlocked, grant}
   project_info      -> name, path, description, dates, units factor, counts
   list_entities     type_contains, layer, name_contains, graphical_only,
                     limit (200), offset -> {total_matched, returned, offset,
@@ -96,38 +129,34 @@ params "units" == "meters"; TBC stores everything in meters internally)
                     TBC; the MCP tool of that name uses TBC's Delete command instead
   save_project      -> {saved}
   run_command       key, args -> {queued: true}  (async, see Threading)
-  execute_python    code, transaction (True) -> {stdout, result}
+  execute_python    code, transaction (True), rollback (False), intent ->
+                    {stdout, result[, rolled_back]}
 
 execute_python
 --------------
-Runs arbitrary IronPython on the UI thread with a fresh namespace (clr,
-project/prj, wv, bridge = the TbcHandlers instance, jsonable, result, and the
-TBC types imported below). The code reports back by assigning `result`
-(converted with jsonable, depth 3) and by printing (last 20000 characters of
-stdout are returned). With transaction=True (the default) and a project open,
-the code runs inside transact(): one "MCP: python" undo step that rolls back
-if the code raises. The server's run_ipy() uses this to send the helper
-modules in mcp_server/ipy/ (with transaction=False by default).
+Runs IronPython on the UI thread with a fresh namespace (clr, project/prj, wv,
+bridge = the TbcHandlers instance, jsonable, result, and the TBC types imported
+below). The code reports back by assigning `result` (converted with jsonable,
+depth 3) and by printing (last 20000 characters of stdout are returned).
+- transaction=True (default) with a project open: inside transact(), one
+  "MCP: python" undo step that rolls back if the code raises.
+- rollback=True: a query, inside a transaction that is never committed, so
+  nothing it changed in the project is kept and no undo step is added.
+The server's run_ipy() uses this to send the helper modules in mcp_server/ipy/.
 
 Ribbon light
 ------------
-The button shows a green (ON) or red (OFF) dot drawn in code (_status_icon).
-TBC saves the ribbon appearance when it exits and restores it at startup,
-after macros are set up, so a stale "ON" could come back (for example after a
-crash). Three things keep the light honest:
+The Macros > MCP button and the tab's AI Connection button show a green (ON)
+or red (OFF) dot drawn in code (_status_icon). TBC saves the ribbon appearance
+when it exits and restores it at startup, after macros are set up, so a stale
+"ON" could come back (for example after a crash). Three things keep it honest:
   - _schedule_startup_reset() re-applies OFF once the UI is idle at startup,
-  - _install_close_reset() sets OFF when the main window starts closing,
-    before TBC saves its ribbon layout,
+  - _install_close_reset() sets OFF (and removes the tab) when the main window
+    starts closing, before TBC saves its ribbon layout,
   - _start_status_monitor() checks every 2 s whether the bridge is really
-    listening and recolors the button (and forgets a dead instance).
+    listening and redraws the button and the tab when anything changed.
 
-Shutdown and cleanup
---------------------
-BridgeServer.stop() (second click, or AppDomain.ProcessExit when TBC exits
-normally) stops the listener, which ends the accept loop, and deletes the info
-file. Socket threads are background threads, so they never keep TBC alive.
-After a crash the info file stays behind; the server sees its dead pid and
-removes it.
+Log: %LOCALAPPDATA%\\TBC-MCP\\bridge.log (never a key, grant or password).
 """
 import clr
 import sys
@@ -138,12 +167,12 @@ import traceback
 clr.AddReference("System")
 clr.AddReference("WindowsBase")       # WPF Dispatcher (System.Windows.Threading)
 clr.AddReference("System.Drawing")    # Bitmap for the status light, ColorTranslator for "#RRGGBB" colors
-from System import Func, Action, Object, Array, Guid, AppDomain, Environment, DateTime, UInt32
+from System import Func, Action, Object, Array, Guid, AppDomain, Environment, DateTime, UInt32, Byte, BitConverter, Convert, Char
 from System.Collections.Generic import List
 from System.Threading import Thread, ThreadStart
 from System.Net import IPAddress
 from System.Net.Sockets import TcpListener
-from System.IO import StreamReader, StreamWriter, Path, File, FileInfo
+from System.IO import StreamReader, StreamWriter, Path, File, FileInfo, Directory
 from System.Text import UTF8Encoding
 from System.Windows.Threading import Dispatcher, DispatcherPriority
 from System.Drawing import Bitmap, ColorTranslator
@@ -222,26 +251,332 @@ if IN_TBC:
 else:
     TbcPoint = Model3D = _ls = TrimbleOffice = None
 
-BRIDGE_VERSION = "0.2.0"            # reported by ping and written to the info file
-DEFAULT_PORT = 47821                # first port tried; BridgeServer.start() tries this and the next 9
+BRIDGE_VERSION = "0.3.0"            # reported by ping and written to the session file
+DEFAULT_PORT = 47821                # session 1; BridgeServer.start() tries this and the next 9 (sessions 1-10)
+MAX_SESSIONS = 10
 INSTANCE_KEY = "TbcMcpBridge.Instance"  # AppDomain slot holding the running BridgeServer (see Execute)
-INFO_FILE = Path.Combine(Path.GetTempPath(), "tbc_mcp_bridge.json")  # read by the server's bridge_endpoint()
+MAX_REQUEST_CHARS = 1024 * 1024     # one request line at most 1 MiB (as Civil 3D MCP's plugin)
+READ_TIMEOUT_MS = 30000             # a client must send its request line within 30 s
+QUIET_SPELL_S = 15 * 60             # "AI active" is announced again after this long without a request
+
+# The Windows user's own folder (as the MCP server's license profiles): session files, settings, password, log
+USER_DIR = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TBC-MCP")
+SESSIONS_DIR = Path.Combine(USER_DIR, "sessions")
+PERMISSIONS_FILE = Path.Combine(USER_DIR, "ai-permissions.json")
+PASSWORD_FILE = Path.Combine(USER_DIR, "connection-password.dat")
+LOG_FILE = Path.Combine(USER_DIR, "bridge.log")
+# Bridge 0.2.0's info file: removed when this bridge starts, so a new MCP server never talks to a dead old bridge
+LEGACY_INFO_FILE = Path.Combine(Path.GetTempPath(), "tbc_mcp_bridge.json")
+
+
+# ---------------------------------------------------------------------------
+# Small helpers: log, files, random keys, constant-time compare
+# ---------------------------------------------------------------------------
+def _log(text):
+    """Append a timestamped line to %LOCALAPPDATA%\\TBC-MCP\\bridge.log. Never raises.
+
+    The log is deleted and started over once it passes about 200 KB, so it can't grow without bound. It never holds
+    a key, grant or password.
+    """
+    try:
+        Directory.CreateDirectory(USER_DIR)
+        if File.Exists(LOG_FILE) and FileInfo(LOG_FILE).Length > 200000:
+            File.Delete(LOG_FILE)
+        File.AppendAllText(LOG_FILE, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + text + "\r\n")
+    except:
+        pass
+
+
+def _write_atomic(path, text):
+    """Write `text` (UTF-8, no BOM) to `path` through a hidden temp file in the same folder, then replace."""
+    folder = Path.GetDirectoryName(path)
+    Directory.CreateDirectory(folder)
+    tmp = Path.Combine(folder, "." + Path.GetFileName(path) + "." + Guid.NewGuid().ToString("N") + ".tmp")
+    File.WriteAllText(tmp, text, UTF8Encoding(False))
+    try:
+        if File.Exists(path):
+            File.Replace(tmp, path, None)
+        else:
+            File.Move(tmp, path)
+    finally:
+        try:
+            if File.Exists(tmp):
+                File.Delete(tmp)
+        except:
+            pass
+
+
+def _random_hex(nbytes):
+    """`nbytes` cryptographically random bytes as lowercase hex (64 characters for 32 bytes)."""
+    from System.Security.Cryptography import RandomNumberGenerator
+    buf = Array.CreateInstance(Byte, nbytes)
+    rng = RandomNumberGenerator.Create()
+    try:
+        rng.GetBytes(buf)
+    finally:
+        rng.Dispose()
+    return BitConverter.ToString(buf).replace("-", "").lower()
+
+
+def _same(a, b):
+    """Compare two strings in constant time (so timing can't reveal how much of a key or grant was right)."""
+    if not isinstance(a, str) or not isinstance(b, str) or len(a) != len(b):
+        return False
+    diff = 0
+    for x, y in zip(a, b):
+        diff |= ord(x) ^ ord(y)
+    return diff == 0
+
+
+def _sha256_hex(data_bytes):
+    from System.Security.Cryptography import SHA256
+    h = SHA256.Create()
+    try:
+        return BitConverter.ToString(h.ComputeHash(data_bytes)).replace("-", "").lower()
+    finally:
+        h.Dispose()
+
+
+def _macro_file_hash():
+    """SHA-256 of this macro file as installed (health shows it, so the build that is running can be checked)."""
+    try:
+        return _sha256_hex(File.ReadAllBytes(Path.Combine(_macro_folder(), "TbcMcpBridge.py")))
+    except:
+        return None
+
+
+def _macro_folder():
+    f = AppDomain.CurrentDomain.GetData("TbcMcpBridge.Folder")
+    return str(f) if f else Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                                         "Trimble", "MacroCommands3", "MCP")
+
+
+# ---------------------------------------------------------------------------
+# AI permissions (the ribbon's AI Permissions group), as Civil 3D MCP's AiPermissions.cs
+# ---------------------------------------------------------------------------
+LEVELS = ("read_only", "edit", "full")
+LEVEL_NAMES = {"read_only": "Read only", "edit": "Edit", "full": "Edit + Python"}
+LEVEL_ALLOWS = {"read_only": "reading only; nothing in the project may change",
+                "edit": "reading, and changes through the dedicated tools and TBC's own commands (no Python that "
+                        "changes the project)",
+                "full": "everything, Python that changes the project included"}
+
+
+class Permissions(object):
+    """The level the user chose for the AI and whether it is paused. Saved per Windows user in
+    %LOCALAPPDATA%\\TBC-MCP\\ai-permissions.json ({"level": "edit", "paused": false}). No file: Edit + Python (as
+    before the setting existed). A damaged file falls back to Read only until the level is set on the ribbon."""
+    def __init__(self):
+        self.level, self.paused, self.source = "full", False, "default (no settings file)"
+        try:
+            if File.Exists(PERMISSIONS_FILE):
+                d = json.loads(File.ReadAllText(PERMISSIONS_FILE))
+                if not isinstance(d, dict) or d.get("level") not in LEVELS:
+                    raise Exception("unknown level")
+                self.level, self.paused, self.source = d["level"], bool(d.get("paused")), "saved setting"
+        except Exception as ex:
+            self.level, self.paused = "read_only", False
+            self.source = "ai-permissions.json couldn't be read (%s); Read only until the level is set on the ribbon" % ex
+
+    def save(self):
+        try:
+            _write_atomic(PERMISSIONS_FILE, json.dumps({"level": self.level, "paused": self.paused}))
+        except Exception as ex:
+            _log("could not save AI permissions: " + _err_text(ex))
+
+    def set_level(self, level):
+        self.level, self.source = level, "set on the ribbon"
+        self.save()
+        _log("AI permission level -> " + LEVEL_NAMES[level])
+
+    def set_paused(self, paused):
+        self.paused, self.source = bool(paused), "set on the ribbon"
+        self.save()
+        _log("AI " + ("paused" if paused else "resumed"))
+
+    def describe(self):
+        return {"level": LEVEL_NAMES[self.level], "paused": self.paused,
+                "allows": "nothing but bridge_status until the user resumes it" if self.paused else LEVEL_ALLOWS[self.level],
+                "source": self.source}
+
+    def refusal(self, method, intent):
+        """(code, message) when the user's setting refuses this request, else None. Health and unlock always pass."""
+        if method in ("ping", "unlock_session"):
+            return None
+        if self.paused:
+            return ("TBC.PAUSED", "The user has paused the AI on the TBC MCP ribbon tab. Nothing ran. Ask the user to "
+                                  "resume it when they want you to continue.")
+        if intent in ("read", "query"):
+            return None
+        if self.level == "read_only":
+            return ("TBC.PERMISSION_DENIED", "The user has set the AI to Read only on the TBC MCP ribbon tab, so the "
+                    "project may not be changed. Nothing ran. Reading still works (and execute_python read_only=true); "
+                    "ask the user to raise the level if the change is wanted.")
+        if intent == "code" and self.level != "full":
+            return ("TBC.PERMISSION_DENIED", "The user has set the AI to %s on the TBC MCP ribbon tab, which doesn't "
+                    "allow Python that may change the project. Nothing ran. Use a dedicated tool or a TBC command panel "
+                    "for the change, execute_python read_only=true to look things up, or ask the user to choose Edit + "
+                    "Python." % LEVEL_NAMES[self.level])
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Optional password (the ribbon's Password group), as Civil 3D MCP's SessionPassword.cs
+# ---------------------------------------------------------------------------
+PASSWORD_ENTROPY = "TbcMcpBridge connection password v1"
+MAX_FAILURES = 5
+LOCKOUT_S = 60
+
+
+class Password(object):
+    """A password the user may set on the ribbon. Stored encrypted for the Windows user (DPAPI, CurrentUser, fixed
+    entropy) in %LOCALAPPDATA%\\TBC-MCP\\connection-password.dat. With one set, an AI must unlock the session once
+    (bridge method unlock_session, tbc_session action=unlock) and then sends the grant it got with every request.
+    Five wrong tries block unlocking for a minute. Setting, changing or clearing it, or turning the connection off,
+    revokes every grant. A file that can't be decrypted fails closed: no unlock can match until a new one is set."""
+    def __init__(self):
+        self.value, self.unreadable = None, False
+        self.grants = set()
+        self.failures, self.locked_until = 0, None
+        try:
+            if File.Exists(PASSWORD_FILE):
+                self.value = self._unprotect(File.ReadAllText(PASSWORD_FILE).strip())
+        except Exception as ex:
+            self.value, self.unreadable = _random_hex(32), True
+            _log("connection-password.dat couldn't be read (%s): no unlock can match until a new password is set" % ex)
+
+    @staticmethod
+    def _dpapi():
+        clr.AddReference("System.Security")
+        from System.Security.Cryptography import ProtectedData, DataProtectionScope
+        return ProtectedData, DataProtectionScope
+
+    def _protect(self, text):
+        PD, Scope = self._dpapi()
+        from System.Text import Encoding
+        return Convert.ToBase64String(PD.Protect(Encoding.UTF8.GetBytes(text), Encoding.UTF8.GetBytes(PASSWORD_ENTROPY),
+                                                 Scope.CurrentUser))
+
+    def _unprotect(self, b64):
+        PD, Scope = self._dpapi()
+        from System.Text import Encoding
+        return Encoding.UTF8.GetString(PD.Unprotect(Convert.FromBase64String(b64), Encoding.UTF8.GetBytes(PASSWORD_ENTROPY),
+                                                    Scope.CurrentUser))
+
+    def required(self):
+        return self.value is not None
+
+    def set(self, text):
+        """Set (4-128 characters) or clear (blank) the password. Returns a message for the user."""
+        text = (text or "").strip()
+        if not text:
+            return self.clear()
+        if len(text) < 4 or len(text) > 128:
+            return "The password must be 4 to 128 characters. Nothing changed."
+        _write_atomic(PASSWORD_FILE, self._protect(text))
+        self.value, self.unreadable = text, False
+        self.revoke_all()
+        _log("connection password set")
+        return "Password set. An AI now needs it (you give it to the AI) before it can work in this TBC."
+
+    def clear(self):
+        try:
+            if File.Exists(PASSWORD_FILE):
+                File.Delete(PASSWORD_FILE)
+        except Exception as ex:
+            _log("could not delete the password file: " + _err_text(ex))
+        self.value, self.unreadable = None, False
+        self.revoke_all()
+        _log("connection password cleared")
+        return "Password cleared. AI assistants connect as before."
+
+    def revoke_all(self):
+        self.grants = set()
+        self.failures, self.locked_until = 0, None
+
+    def granted(self, grant):
+        return not self.required() or (isinstance(grant, str) and grant in self.grants)
+
+    def unlock(self, presented):
+        """{"unlocked": True, "grant"} or raises CodedError (TBC.INVALID_INPUT / PASSWORD_WRONG / PASSWORD_LOCKED)."""
+        if not self.required():
+            raise CodedError("TBC.INVALID_INPUT", "This TBC session has no password; nothing to unlock.")
+        now = DateTime.UtcNow
+        if self.locked_until is not None and now < self.locked_until:
+            raise CodedError("TBC.PASSWORD_LOCKED", "Too many wrong passwords. Try again in %d s."
+                             % int((self.locked_until - now).TotalSeconds + 1))
+        from System.Text import Encoding
+        ok = _same(_sha256_hex(Encoding.UTF8.GetBytes((presented or "").strip())),
+                   _sha256_hex(Encoding.UTF8.GetBytes(self.value)))
+        if not ok:
+            self.failures += 1
+            _log("a wrong password was tried for the AI connection (%d of %d)" % (self.failures, MAX_FAILURES))
+            if self.failures >= MAX_FAILURES:
+                self.failures = 0
+                self.locked_until = now.AddSeconds(LOCKOUT_S)
+                raise CodedError("TBC.PASSWORD_LOCKED", "Wrong password. Too many wrong passwords: unlocking is "
+                                                        "blocked for a minute.")
+            raise CodedError("TBC.PASSWORD_WRONG", "Wrong password (%d tries left). Ask the user for the password set "
+                             "on the TBC MCP ribbon tab." % (MAX_FAILURES - self.failures))
+        self.failures = 0
+        grant = _random_hex(32)
+        self.grants.add(grant)
+        _log("an AI assistant unlocked this session with the password")
+        return {"unlocked": True, "grant": grant}
+
+
+class CodedError(Exception):
+    """A refusal with a TBC.* code: the reply carries {"code"} next to "error", and no traceback."""
+    def __init__(self, code, message):
+        Exception.__init__(self, message)
+        self.code = code
+
+
+def _state():
+    """The process-wide Permissions and Password (created once, kept in AppDomain slots so every click and request
+    sees the same ones however TBC loads this module)."""
+    perms = AppDomain.CurrentDomain.GetData("TbcMcpBridge.Permissions")
+    if perms is None:
+        perms = Permissions()
+        AppDomain.CurrentDomain.SetData("TbcMcpBridge.Permissions", perms)
+    pw = AppDomain.CurrentDomain.GetData("TbcMcpBridge.Password")
+    if pw is None:
+        pw = Password()
+        AppDomain.CurrentDomain.SetData("TbcMcpBridge.Password", pw)
+    return perms, pw
+
+
+# What a request does, for the permission check (the MCP server says it for execute_python as params.intent)
+WRITE_METHODS = ("create_points", "create_linestring", "create_layer", "set_properties", "save_project",
+                 "run_command", "delete_entities")
+
+
+def _intent(method, params):
+    if method == "execute_python":
+        if params.get("rollback"):
+            return "query"
+        it = params.get("intent")
+        return it if it in ("read", "query", "edit", "code") else "code"
+    return "edit" if method in WRITE_METHODS else "read"
 
 
 # ---------------------------------------------------------------------------
 # Macro entry points
 # ---------------------------------------------------------------------------
-# State that must survive between clicks (the running server, the close hook, the status timer) is kept in
-# AppDomain.CurrentDomain data slots rather than module globals. The slots are process-wide, so a later
-# Setup/Execute call finds them however TBC loads this module.
+# State that must survive between clicks (the running server, the close hook, the status timer, the ribbon tab, the
+# permissions and password) is kept in AppDomain.CurrentDomain data slots rather than module globals. The slots are
+# process-wide, so a later Setup/Execute call finds them however TBC loads this module.
 def Setup(cmdData, macroFileFolder):
-    """TBC macro entry point: describe the ribbon button when TBC registers the macro.
+    """TBC macro entry point: describe the Macros > MCP button when TBC registers the macro, and build the TBC MCP
+    ribbon tab once the UI is idle.
 
     cmdData: TBC's command description object (Key, Caption, tab/group keys, tooltip, images).
-    macroFileFolder: folder the macro was loaded from (unused).
-    Side effects: sets the button image to the current light state and, if the bridge is not running,
-    schedules the startup reset of the light (see _schedule_startup_reset).
+    macroFileFolder: folder the macro was loaded from (remembered for the About window and the health hash).
     """
+    try:
+        AppDomain.CurrentDomain.SetData("TbcMcpBridge.Folder", str(macroFileFolder))
+    except:
+        pass
     # Key / CommandName are what _update_ribbon looks the tool up by (AppToolbar.Tools["TbcMcpBridge"]).
     cmdData.Key = "TbcMcpBridge"
     cmdData.CommandName = "TbcMcpBridge"
@@ -254,71 +589,83 @@ def Setup(cmdData, macroFileFolder):
         cmdData.Version = 0.1
         cmdData.MacroAuthor = "TBC MCP"
         cmdData.ToolTipTitle = "MCP Bridge"
-        cmdData.ToolTipTextFormatted = "Start or stop the local bridge that lets an AI assistant (MCP) work with this project."
+        cmdData.ToolTipTextFormatted = ("Turn the AI connection on or off (the same as AI Connection on the TBC MCP "
+                                        "ribbon tab).")
     except:
         pass
     try:
         cmdData.EnableNoProject = True  # keep the button usable when no project is open
     except:
         pass
-    # Status light: red at startup (bridge not running); Execute switches it to green/red.
     running = AppDomain.CurrentDomain.GetData(INSTANCE_KEY) is not None
     try:
         cmdData.ImageSmall = _status_icon(16, running)
         cmdData.ImageLarge = _status_icon(32, running)
     except:
         pass
-    _log("setup (bridge running=%s)" % running)
+    _log("setup %s (bridge running=%s)" % (BRIDGE_VERSION, running))
     if not running:
-        # TBC restores the ribbon layout it saved at last exit (which may say ON, e.g. after a
-        # crash) *after* macros are set up, so re-apply OFF once the UI is idle.
+        # TBC restores the ribbon layout it saved at last exit (which may say ON, e.g. after a crash) *after*
+        # macros are set up, so re-apply OFF once the UI is idle; the TBC MCP tab is built at the same time.
         _schedule_startup_reset()
 
 
 def Execute(cmd, currentProject, macroFileFolder, parameters):
-    """TBC macro entry point: the ribbon button was clicked. Toggles the bridge.
+    """TBC macro entry point: Macros > MCP > MCP Bridge was clicked. Toggles the AI connection (as the ribbon tab's
+    AI Connection button does). Runs on TBC's UI thread."""
+    AppDomain.CurrentDomain.SetData("TbcMcpBridge.FallbackProject", currentProject)
+    _toggle_connection()
 
-    Runs on TBC's UI thread. currentProject is kept as a fallback project for TbcHandlers (the handlers
-    prefer whatever project is current at call time). cmd, macroFileFolder and parameters are unused.
-    - Bridge running and alive: stop it, light OFF, tell the user.
-    - Bridge instance present but dead (it stopped on its own): clean it up and start a new one.
-    - No bridge: start one, light ON, hook window-close and the 2 s status monitor, show the port
-      (and any optional import that failed).
+
+def _toggle_connection(want=None):
+    """Turn the AI connection on or off (want=None: the other way round). Runs on the UI thread.
+    - On and alive: stop it (deletes the session file, revokes every password grant), light OFF.
+    - An instance that died on its own: cleaned up, and a new one started.
+    - Off: start one (session file with a fresh key), light ON, hook window-close and the 2 s status monitor.
     """
     existing = AppDomain.CurrentDomain.GetData(INSTANCE_KEY)
-    if existing is not None:
-        alive = _bridge_actually_running()
+    alive = _bridge_actually_running()
+    if existing is not None and (want is None or want is False):
         try:
             existing.stop()
         except:
             pass
         AppDomain.CurrentDomain.SetData(INSTANCE_KEY, None)
+        _state()[1].revoke_all()
         if alive:
             _update_ribbon(False)
-            _log("bridge stopped by user")
-            _message("MCP bridge stopped.")
+            _log("AI connection turned off by the user")
             return
-        # it had died on its own: fall through and start a fresh one
-    # Dispatcher.CurrentDispatcher here is the UI thread's dispatcher, because Execute runs on the UI thread.
-    # The server uses it to run every request on this thread.
-    server = BridgeServer(TbcHandlers(currentProject), Dispatcher.CurrentDispatcher)
-    port = server.start()
+    if want is False:
+        _update_ribbon(False)
+        return
+    if alive and want is True:
+        return
+    try:
+        server = BridgeServer(TbcHandlers(AppDomain.CurrentDomain.GetData("TbcMcpBridge.FallbackProject")),
+                              Dispatcher.CurrentDispatcher)
+        port = server.start()
+    except Exception as ex:
+        _update_ribbon(False)
+        _log("could not turn the AI connection on: " + _err_text(ex))
+        _message("The AI connection couldn't be turned on:\n\n" + _err_text(ex) +
+                 "\n\nUp to 10 TBC windows can have it on at once (ports %d-%d)." % (DEFAULT_PORT, DEFAULT_PORT + 9))
+        return
     AppDomain.CurrentDomain.SetData(INSTANCE_KEY, server)
     _update_ribbon(True, port)
     _install_close_reset()
     _start_status_monitor()
-    _log("bridge started on port %d" % port)
-    msg = "MCP bridge running on 127.0.0.1:" + str(port) + "\n\nClick the macro again to stop it."
+    _log("AI connection on: session %d, port %d" % (server.session_number, port))
     if _IMPORT_ERRORS:
-        msg += "\n\nSome features unavailable:\n" + "\n".join(_IMPORT_ERRORS)
-    _message(msg)
+        _message("The AI connection is on (session %d, port %d), but some features are unavailable:\n\n%s"
+                 % (server.session_number, port, "\n".join(_IMPORT_ERRORS)))
 
 
 # ---------------------------------------------------------------------------
-# Ribbon status light, log file and user messages
+# Ribbon: the Macros > MCP button's light and the TBC MCP tab
 # ---------------------------------------------------------------------------
 def _status_icon(size, running):
-    """Green (running) or red (stopped) dot used as the ribbon button image.
+    """Green (running) or red (stopped) dot used as a ribbon image.
 
     size: bitmap width/height in pixels (16 for the small image, 32 for the large one).
     Returns a new System.Drawing.Bitmap (drawn in code, so the macro needs no image files).
@@ -342,35 +689,17 @@ def _status_icon(size, running):
     return bmp
 
 
-LOG_FILE = Path.Combine(Path.GetTempPath(), "tbc_mcp_bridge.log")
-
-
-def _log(text):
-    """Append a timestamped line to %TEMP%\\tbc_mcp_bridge.log. Never raises.
-
-    The log is deleted and started over once it passes about 200 KB, so it can't grow without bound.
-    """
-    try:
-        if File.Exists(LOG_FILE) and FileInfo(LOG_FILE).Length > 200000:
-            File.Delete(LOG_FILE)
-        File.AppendAllText(LOG_FILE, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + text + "\r\n")
-    except:
-        pass
-
-
 def _install_close_reset():
-    """Set the light back to OFF when TBC's main window starts closing, before TBC saves its ribbon layout.
-
-    Hooks TrimbleOffice.TheOffice.MainForm.FormClosing once per process (the handler is remembered in the
-    "TbcMcpBridge.CloseHook" AppDomain slot so repeated starts don't add it again). Failures are only logged.
-    """
+    """When TBC's main window starts closing (before TBC saves its ribbon layout): light OFF and the TBC MCP tab
+    removed, so the saved layout holds neither a stale ON nor tools without their handlers. Hooked once per process."""
     if AppDomain.CurrentDomain.GetData("TbcMcpBridge.CloseHook") is not None:
         return
     try:
         def on_closing(sender, e):
-            """FormClosing handler: show OFF so the layout TBC saves on exit doesn't say ON."""
+            """FormClosing handler: show OFF and take the TBC MCP tab away before TBC saves its ribbon layout."""
             _update_ribbon(False)
-            _log("main window closing -> light OFF")
+            _remove_tab()
+            _log("main window closing -> light OFF, tab removed")
         TrimbleOffice.TheOffice.MainForm.FormClosing += on_closing
         AppDomain.CurrentDomain.SetData("TbcMcpBridge.CloseHook", on_closing)
     except Exception as ex:
@@ -389,30 +718,33 @@ def _bridge_actually_running():
 
 
 def _start_status_monitor():
-    """Every 2 s (on the UI thread) make the light match whether the bridge is really listening.
+    """Every 2 s (on the UI thread) make the button light and the TBC MCP tab match the real state.
 
-    Uses a System.Windows.Forms.Timer, whose Tick runs on the UI thread, so the ribbon can be changed
-    directly. Started once per process (the timer is kept in the "TbcMcpBridge.Monitor" AppDomain slot, which
-    is also the started-already flag). The ribbon is only touched when the state changes.
+    A System.Windows.Forms.Timer, whose Tick runs on the UI thread, so the ribbon can be changed directly. Started
+    once per process (kept in the "TbcMcpBridge.Monitor" slot). The ribbon is only touched when something changed.
     """
     if AppDomain.CurrentDomain.GetData("TbcMcpBridge.Monitor") is not None:
         return
     try:
         clr.AddReference("System.Windows.Forms")
         from System.Windows.Forms import Timer
-        state = {"shown": None}  # last state successfully shown on the button (None = not yet known)
+        state = {"shown": None}
         def tick(sender, e):
-            """Timer tick: recolor the button if the real bridge state differs from what it shows."""
+            """Timer tick: recolor the button and refresh the tab if the real state differs from what it shows."""
             alive = _bridge_actually_running()
-            if alive != state["shown"]:
-                srv = AppDomain.CurrentDomain.GetData(INSTANCE_KEY)
-                if not alive and srv is not None:
-                    # bridge died on its own: drop the dead instance so the next click starts fresh
-                    AppDomain.CurrentDomain.SetData(INSTANCE_KEY, None)
-                    _log("bridge no longer listening -> light OFF")
-                # Only remember the new state if the ribbon update worked, so a failed update is retried next tick.
+            srv = AppDomain.CurrentDomain.GetData(INSTANCE_KEY)
+            if not alive and srv is not None:
+                # bridge died on its own: drop the dead instance (and its session file) so the next click starts fresh
+                try:
+                    srv.stop()
+                except:
+                    pass
+                AppDomain.CurrentDomain.SetData(INSTANCE_KEY, None)
+                _log("bridge no longer listening -> light OFF")
+            sig = (alive, _tab_signature())
+            if sig != state["shown"]:
                 if _update_ribbon(alive, getattr(srv, "port", None)):
-                    state["shown"] = alive
+                    state["shown"] = sig
         t = Timer()
         t.Interval = 2000  # milliseconds
         t.Tick += tick
@@ -423,17 +755,12 @@ def _start_status_monitor():
 
 
 def _schedule_startup_reset(tries=[0]):
-    """At TBC startup, keep re-applying the OFF light until the ribbon tool exists, then start the monitors.
-
-    TBC restores its saved ribbon layout after macros are set up, and the tool may not exist yet when Setup
-    runs, so each attempt is queued on the UI dispatcher at ApplicationIdle priority (after TBC's own pending
-    work) and retried up to 200 times. Stops early if the user has started the bridge in the meantime.
-    tries: the mutable default list is a deliberate attempt counter shared by the queued attempts.
-    """
+    """At TBC startup, keep re-applying the OFF light until the ribbon tool exists, then build the TBC MCP tab and
+    start the monitors. Queued at ApplicationIdle priority and retried up to 200 times; stops early if the user has
+    started the bridge in the meantime. tries: the mutable default list is a deliberate attempt counter."""
     try:
-        from System.Windows.Threading import DispatcherPriority
         def attempt():
-            """One try: set OFF; on success hook window-close and the status monitor, else queue another try."""
+            """One try: set OFF; on success build the tab, hook window-close and the status monitor, else retry."""
             tries[0] += 1
             if AppDomain.CurrentDomain.GetData(INSTANCE_KEY) is not None:
                 return
@@ -451,14 +778,9 @@ def _schedule_startup_reset(tries=[0]):
 
 
 def _update_ribbon(running, port=None):
-    """Recolor the macro's ribbon button (Macros tab > MCP) to show bridge state. Returns True on success.
-
-    running: True for green "MCP Bridge ON", False for red "MCP Bridge OFF".
-    port: shown in the tooltip when running.
-    The ribbon is an Infragistics UltraToolbarsManager (MainForm.AppToolbar); the tool is found by the Key set in
-    Setup and changed through its SharedProps. Returns False (never raises) when TrimbleOffice is unavailable or the
-    tool doesn't exist yet; callers use that to retry.
-    """
+    """Make the Macros > MCP button (light, caption, tooltip) and the TBC MCP tab show the current state. Returns
+    True when the Macros button was found and updated (callers retry otherwise). Never raises."""
+    ok = False
     try:
         tm = TrimbleOffice.TheOffice.MainForm.AppToolbar
         sp = tm.Tools["TbcMcpBridge"].SharedProps
@@ -466,20 +788,326 @@ def _update_ribbon(running, port=None):
         sp.AppearancesLarge.Appearance.Image = _status_icon(32, running)
         sp.Caption = "MCP Bridge ON" if running else "MCP Bridge OFF"
         try:
-            sp.ToolTipText = ("Running on 127.0.0.1:" + str(port) + ". Click to stop.") if running else "Stopped. Click to start."
+            sp.ToolTipText = ("Session %s on 127.0.0.1:%s. Click to turn the AI connection off." % (_session_number(port), port)
+                              if running else "AI connection off. Click to turn it on.")
         except:
             pass
-        return True
+        ok = True
     except:
-        return False
+        pass
+    try:
+        _build_tab()
+        _refresh_tab(running, port)
+    except Exception as ex:
+        _log("TBC MCP tab: " + _err_text(ex))
+    return ok
+
+
+def _session_number(port):
+    try:
+        return int(port) - DEFAULT_PORT + 1
+    except:
+        return None
+
+
+# The TBC MCP ribbon tab. TBC handles every click on a ribbon TOOL itself, as one of its own commands (a ButtonTool
+# keyed "TbcMcp.X" made TBC say "Command 'TbcMcp.X' is not available", seen on 2026.20.1), so each group is ONE
+# Infragistics ControlContainerTool hosting a small WinForms panel: its buttons, toggles, labels and the password box
+# are ordinary WinForms controls whose events come to this macro and never reach TBC's command lookup.
+TAB_KEY = "TbcMcp.Tab"
+GROUPS = (("TbcMcp.G.Conn", "AI Connection", "TbcMcp.C.Conn"),
+          ("TbcMcp.G.Perm", "AI Permissions", "TbcMcp.C.Perm"),
+          ("TbcMcp.G.Pw", "Password (optional)", "TbcMcp.C.Pw"))
+ALL_TOOLS = [g[2] for g in GROUPS]
+CONTROLS_SLOT = "TbcMcpBridge.TabControls"   # dict of the hosted WinForms controls, by name
+
+
+def _toolbars():
+    """TBC's ribbon (an Infragistics UltraToolbarsManager) and the Infragistics toolbar namespace, taken from the
+    assembly the ribbon itself comes from (v22.2 on TBC 2026.10 and 2026.20), so a TBC that ships another Infragistics
+    version still works."""
+    tm = TrimbleOffice.TheOffice.MainForm.AppToolbar
+    clr.AddReference(tm.GetType().Assembly)
+    import Infragistics.Win.UltraWinToolbars as UT
+    return tm, UT
+
+
+def _remove_tab():
+    """Take the TBC MCP tab and its tools off the ribbon (before TBC saves its layout). Never raises."""
+    try:
+        tm, UT = _toolbars()
+        if TAB_KEY in [t.Key for t in tm.Ribbon.Tabs]:
+            tm.Ribbon.Tabs.Remove(tm.Ribbon.Tabs[TAB_KEY])
+        for k in ALL_TOOLS:
+            if tm.Tools.Exists(k):
+                tm.Tools.Remove(tm.Tools[k])
+        AppDomain.CurrentDomain.SetData("TbcMcpBridge.TabBuilt", None)
+        AppDomain.CurrentDomain.SetData(CONTROLS_SLOT, None)
+    except Exception as ex:
+        _log("could not remove the TBC MCP tab: " + _err_text(ex))
+
+
+def _build_tab():
+    """Add the TBC MCP ribbon tab once per process (Civil 3D MCP's ribbon tab, in TBC's Infragistics ribbon):
+      AI Connection:       [light] AI Connection: ON/OFF, the session line, Details, About
+      AI Permissions:      [light] "AI may: ..." line, Read only / Edit / Edit + Python, Pause AI / Resume AI
+      Password (optional): a password box (type, Enter), "Password: ...", Show/Hide, Clear
+    A tab TBC restored from its saved layout is removed first, so every control has its handler."""
+    if AppDomain.CurrentDomain.GetData("TbcMcpBridge.TabBuilt") is not None:
+        return
+    clr.AddReference("System.Windows.Forms")
+    from System.Windows.Forms import Panel, Button, Label, TextBox, RadioButton, CheckBox, Appearance, \
+        TextImageRelation, Keys, Padding
+    from System.Drawing import Size, Point, Font, ContentAlignment as WCA
+    tm, UT = _toolbars()
+    _remove_tab()
+    font = Font("Segoe UI", 8.25)
+    c = {}
+
+    def panel(w):
+        p = Panel()
+        p.Size = Size(w, 70)
+        p.Font = font
+        return p
+
+    def put(p, ctl, name, x, y, w, h=22, text=""):
+        ctl.Location = Point(x, y)
+        ctl.Size = Size(w, h)
+        ctl.Text = text
+        p.Controls.Add(ctl)
+        c[name] = ctl
+        return ctl
+
+    # AI Connection
+    p1 = panel(240)
+    b = put(p1, Button(), "conn", 2, 1, 170, 24, "AI Connection: OFF")
+    b.TextImageRelation = TextImageRelation.ImageBeforeText
+    b.ImageAlign = WCA.MiddleLeft
+    b.Click += lambda s, e: _guarded(lambda: _toggle_connection())
+    put(p1, Label(), "status", 4, 28, 234, 18, "Off").AutoEllipsis = True
+    put(p1, Button(), "details", 2, 46, 80, 22, "Details").Click += lambda s, e: _guarded(lambda: _message(_details_text()))
+    put(p1, Button(), "about", 86, 46, 80, 22, "About").Click += lambda s, e: _guarded(_show_about)
+    # AI Permissions
+    p2 = panel(260)
+    lab = put(p2, Label(), "perm", 2, 2, 256, 20, "AI may: Edit + Python")
+    lab.ImageAlign = WCA.MiddleLeft
+    lab.TextAlign = WCA.MiddleLeft  # its text starts with spaces: room for the light (a Label's padding doesn't move it)
+    x = 2
+    for lvl, w in (("read_only", 74), ("edit", 52), ("full", 94)):
+        rb = put(p2, RadioButton(), "lvl_" + lvl, x, 23, w, 22, LEVEL_NAMES[lvl])
+        rb.Appearance = Appearance.Button
+        rb.TextAlign = WCA.MiddleCenter
+        rb.AutoCheck = False  # the user's click sets the level; the radio state is redrawn from the real level
+        rb.Click += (lambda l: (lambda s, e: _guarded(lambda: _state()[0].set_level(l))))(lvl)
+        x += w + 2
+    pz = put(p2, CheckBox(), "pause", 2, 46, 110, 22, "Pause AI")
+    pz.Appearance = Appearance.Button
+    pz.TextAlign = WCA.MiddleCenter
+    pz.AutoCheck = False
+    pz.Click += lambda s, e: _guarded(lambda: _state()[0].set_paused(not _state()[0].paused))
+    # Password (optional)
+    p3 = panel(230)
+    box = put(p3, TextBox(), "pwbox", 2, 2, 160, 22)
+    box.UseSystemPasswordChar = True
+
+    def on_key(s, e):
+        if e.KeyCode == Keys.Enter:
+            e.SuppressKeyPress = True
+            e.Handled = True
+
+            def setit():
+                text = box.Text
+                box.Text = ""
+                msg = _state()[1].set(text)
+                _refresh_session_file()
+                _message(msg)
+            _guarded(setit)
+    box.KeyDown += on_key
+    put(p3, Label(), "pwlabel", 4, 27, 224, 18, "Password: none").AutoEllipsis = True
+    put(p3, Button(), "pwshow", 2, 46, 70, 22, "Show").Click += lambda s, e: _guarded(lambda: AppDomain.CurrentDomain.SetData(
+        "TbcMcpBridge.ShowPw", None if AppDomain.CurrentDomain.GetData("TbcMcpBridge.ShowPw") else True))
+
+    def clear():
+        _state()[1].clear()
+        _refresh_session_file()
+    put(p3, Button(), "pwclear", 76, 46, 70, 22, "Clear").Click += lambda s, e: _guarded(clear)
+
+    tab = tm.Ribbon.Tabs.Add(TAB_KEY)
+    tab.Caption = "TBC MCP"
+    for (gkey, caption, tkey), p in zip(GROUPS, (p1, p2, p3)):
+        tm.Tools.Add(UT.ControlContainerTool(tkey))
+        tool = tm.Tools[tkey]
+        tool.Control = p
+        tool.SharedProps.Caption = ""
+        g = tab.Groups.Add(gkey)
+        g.Caption = caption
+        g.Tools.AddTool(tkey)
+    AppDomain.CurrentDomain.SetData(CONTROLS_SLOT, c)
+    AppDomain.CurrentDomain.SetData("TbcMcpBridge.TabBuilt", True)
+    _log("TBC MCP ribbon tab built")
+
+
+def _tab_signature():
+    """What the tab shows, so the monitor redraws it only when something changed."""
+    perms, pw = _state()
+    srv = AppDomain.CurrentDomain.GetData(INSTANCE_KEY)
+    return (perms.level, perms.paused, pw.required(), pw.unreadable,
+            bool(AppDomain.CurrentDomain.GetData("TbcMcpBridge.ShowPw")),
+            getattr(srv, "active_label", None) if srv is not None else None)
+
+
+def _refresh_tab(running, port):
+    """Texts, lights and toggle states of the TBC MCP tab from the real state. Never raises."""
+    c = AppDomain.CurrentDomain.GetData(CONTROLS_SLOT)
+    if not c:
+        return
+    perms, pw = _state()
+    srv = AppDomain.CurrentDomain.GetData(INSTANCE_KEY)
+    c["conn"].Text = "AI Connection: ON" if running else "AI Connection: OFF"
+    c["conn"].Image = _status_icon(16, running)
+    status = ("Session %s - port %s" % (_session_number(port), port)) if running else "Off"
+    if running and srv is not None and getattr(srv, "active_label", None):
+        status += "  (" + srv.active_label + ")"
+    c["status"].Text = status
+    c["perm"].Text = "      " + ("AI: paused" if perms.paused else "AI may: " + LEVEL_NAMES[perms.level])
+    c["perm"].Image = _status_icon(16, not perms.paused and perms.level != "read_only")
+    for lvl in LEVELS:
+        c["lvl_" + lvl].Checked = (perms.level == lvl)
+    c["pause"].Checked = perms.paused
+    c["pause"].Text = "Resume AI" if perms.paused else "Pause AI"
+    show = bool(AppDomain.CurrentDomain.GetData("TbcMcpBridge.ShowPw"))
+    if pw.unreadable:
+        txt = "Password: (unreadable: set a new one)"
+    elif not pw.required():
+        txt = "Password: none"
+    else:
+        txt = "Password: " + (pw.value if show else u"\u2022" * min(len(pw.value), 12))
+    c["pwlabel"].Text = txt
+    c["pwshow"].Text = "Hide" if show else "Show"
+    c["pwshow"].Enabled = pw.required() and not pw.unreadable
+    c["pwclear"].Enabled = pw.required()
+
+
+def _guarded(fn):
+    """Run a ribbon action; on an error log it, tell the user, and redraw the tab from the real state."""
+    try:
+        fn()
+    except Exception as ex:
+        _log("ribbon action failed: " + _err_text(ex))
+        _message("TBC MCP: that didn't work:\n\n" + _err_text(ex))
+    finally:
+        srv = AppDomain.CurrentDomain.GetData(INSTANCE_KEY)
+        _update_ribbon(_bridge_actually_running(), getattr(srv, "port", None))
+
+
+def _refresh_session_file():
+    srv = AppDomain.CurrentDomain.GetData(INSTANCE_KEY)
+    if srv is not None:
+        try:
+            srv.write_session()
+        except Exception as ex:
+            _log("could not rewrite the session file: " + _err_text(ex))
+
+
+def _details_text():
+    """What Details shows: the connection, permissions, password, what the AI is doing, versions, files."""
+    perms, pw = _state()
+    srv = AppDomain.CurrentDomain.GetData(INSTANCE_KEY)
+    alive = _bridge_actually_running()
+    lines = ["AI connection: " + ("ON - session %s, port %s" % (srv.session_number, srv.port) if alive else "OFF")]
+    d = perms.describe()
+    lines.append("AI may: " + ("paused" if perms.paused else d["level"]) + " (" + d["allows"] + ")")
+    lines.append("Password: " + ("set" if pw.required() else "none") + ("; %d AI unlocked" % len(pw.grants) if pw.grants else ""))
+    if alive:
+        cur = srv.current
+        lines.append("Working on: " + ("%s (%.0f s)" % (cur["method"], (DateTime.UtcNow - cur["since"]).TotalSeconds) if cur else "nothing"))
+        lines.append("Last AI request: " + (srv.last_activity.ToLocalTime().ToString("HH:mm:ss") if srv.last_activity else "none yet"))
+        lines.append("Requests answered: %d" % srv.answered)
+        if srv.finished_after_caller_left:
+            lines.append("Finished after the AI stopped waiting: " + ", ".join(x["method"] for x in srv.finished_after_caller_left))
+        lines.append("Session file: " + srv.session_file)
+    lines.append("Bridge version: " + BRIDGE_VERSION)
+    lines.append("Log: " + LOG_FILE)
+    return "\n".join(lines)
+
+
+ABOUT_LICENSE = """MIT License
+
+Copyright (c) 2026 Michael Wachter
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
+
+
+def _show_about():
+    """About TBC MCP: version, what it is, maintainer, repository, the MIT licence (a WPF window built in code)."""
+    clr.AddReference("PresentationFramework")
+    clr.AddReference("PresentationCore")
+    from System.Windows import Window, Thickness, FontWeights, SizeToContent, WindowStartupLocation, TextWrapping
+    from System.Windows.Controls import StackPanel, TextBlock, TextBox, Button, ScrollBarVisibility
+    from System.Windows.Media import FontFamily
+    w = Window()
+    w.Title = "About TBC MCP"
+    w.Width = 560
+    w.SizeToContent = SizeToContent.Height
+    w.WindowStartupLocation = WindowStartupLocation.CenterScreen
+    sp = StackPanel()
+    sp.Margin = Thickness(16)
+
+    def line(text, bold=False, top=0):
+        t = TextBlock()
+        t.Text = text
+        t.TextWrapping = TextWrapping.Wrap
+        t.Margin = Thickness(0, top, 0, 4)
+        if bold:
+            t.FontWeight = FontWeights.Bold
+        sp.Children.Add(t)
+    line("TBC MCP - bridge %s" % BRIDGE_VERSION, True)
+    line("Lets an AI assistant (an MCP client such as Claude) work in the project open in Trimble Business Center, "
+         "on this PC only, while you watch and decide what it may do.")
+    line("Maintained by Michael Wachter.")
+    line("https://github.com/michaelwachter20/tbc-mcp")
+    line("Not a Trimble product. Trimble and Trimble Business Center are trademarks of Trimble Inc.", top=4)
+    box = TextBox()
+    box.Text = ABOUT_LICENSE
+    box.IsReadOnly = True
+    box.FontFamily = FontFamily("Consolas")
+    box.FontSize = 11
+    box.Height = 230
+    box.VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+    box.Margin = Thickness(0, 8, 0, 8)
+    sp.Children.Add(box)
+    ok = Button()
+    ok.Content = "OK"
+    ok.Width = 80
+    ok.Click += lambda s, e: w.Close()
+    sp.Children.Add(ok)
+    w.Content = sp
+    w.ShowDialog()
 
 
 def _message(text):
-    """Show a modal WPF message box titled "TBC MCP Bridge" (only used from Execute, i.e. on a user click). Never raises."""
+    """Show a modal WPF message box titled "TBC MCP" (only from a user's click). Never raises."""
     try:
         clr.AddReference("PresentationFramework")
         from System.Windows import MessageBox
-        MessageBox.Show(text, "TBC MCP Bridge")
+        MessageBox.Show(text, "TBC MCP")
     except:
         pass
 
@@ -488,35 +1116,39 @@ def _message(text):
 # Socket server
 # ---------------------------------------------------------------------------
 class BridgeServer(object):
-    """Token-protected line-delimited JSON server on 127.0.0.1 that dispatches requests to a handler object.
+    """The AI connection of one TBC window: a loopback JSON-line server whose requests must carry this session's key.
 
     handlers: object with h_<method>(params) functions (TbcHandlers).
     dispatcher: TBC's UI Dispatcher; requests are run through it. None runs handlers on the socket thread
         (only for the test harness outside TBC).
-    port: first port to try (DEFAULT_PORT).
-    Attributes: token (fresh 32-hex-digit GUID per instance), port (the port actually bound after start()),
-    listener (TcpListener), running (False after stop()), accept_thread.
+    Attributes: key (64 hex, fresh each start), port and session_number (port - 47820) after start(), session_file,
+    current ({method, id, since} while a request runs), last_activity, answered, finished_after_caller_left (last 5).
     """
     def __init__(self, handlers, dispatcher=None, port=DEFAULT_PORT):
-        """Store the handler object and dispatcher and make a new session token. Does not open the socket yet."""
         self.handlers = handlers
         self.dispatcher = dispatcher
         self.port = port
-        self.token = Guid.NewGuid().ToString("N")  # "N" = 32 hex digits, no dashes
+        self.session_number = None
+        self.key = _random_hex(32)
         self.listener = None
         self.running = False
+        self.session_file = None
+        self.current = None
+        self.last_activity = None
+        self.active_label = None
+        self.answered = 0
+        self.finished_after_caller_left = []
+        self.started = DateTime.UtcNow
 
     def start(self):
-        """Bind a loopback port, start the accept thread, write the info file. Returns the bound port.
-
-        Tries self.port and the next 9 ports (47821-47830 by default) so a port held by something else, or a
-        stale listener, doesn't stop the bridge. Raises if none can be bound. IPAddress.Loopback means only
-        this machine can connect.
-        """
+        """Bind the first free loopback port of 47821-47830 (exclusively), start the accept thread, write the session
+        file. Returns the port. Raises when every port is taken or the session file can't be written (a session
+        nobody can connect to is no use, so the listener is stopped again)."""
         last = None
-        for p in range(self.port, self.port + 10):
+        for p in range(self.port, self.port + MAX_SESSIONS):
             try:
                 l = TcpListener(IPAddress.Loopback, p)
+                l.ExclusiveAddressUse = True
                 l.Start()
                 self.listener = l
                 self.port = p
@@ -524,24 +1156,52 @@ class BridgeServer(object):
             except Exception as ex:
                 last = ex
         if self.listener is None:
-            raise Exception("Could not bind a port: " + str(last))
+            raise Exception("No free port for the AI connection (%d-%d are all taken): %s"
+                            % (DEFAULT_PORT, DEFAULT_PORT + MAX_SESSIONS - 1, last))
+        self.session_number = self.port - DEFAULT_PORT + 1
+        try:
+            _remove_stale_sessions()
+            self.write_session()
+        except Exception as ex:
+            try:
+                self.listener.Stop()
+            except:
+                pass
+            raise Exception("Could not write the session file in %s: %s" % (SESSIONS_DIR, _err_text(ex)))
+        try:
+            if File.Exists(LEGACY_INFO_FILE):
+                File.Delete(LEGACY_INFO_FILE)  # bridge 0.2.0's file: a new MCP server would talk to it otherwise
+        except:
+            pass
         self.running = True
-        # Background thread: it never keeps the TBC process alive on exit.
         t = Thread(ThreadStart(self._accept_loop))
-        t.IsBackground = True
+        t.IsBackground = True  # never keeps the TBC process alive on exit
         t.Start()
         self.accept_thread = t
-        self._write_info()
-        # Clean up the info file when TBC exits normally. After a crash the MCP server
-        # notices the dead pid in the info file and shuts itself down.
         try:
             AppDomain.CurrentDomain.ProcessExit += self._on_process_exit
         except:
             pass
         return self.port
 
+    def write_session(self):
+        """Write (or rewrite, keeping the key) %LOCALAPPDATA%\\TBC-MCP\\sessions\\<TBC pid>.json, atomically."""
+        perms, pw = _state()
+        build = None
+        try:
+            from System.Diagnostics import Process, FileVersionInfo
+            build = str(FileVersionInfo.GetVersionInfo(Process.GetCurrentProcess().MainModule.FileName).ProductVersion)
+        except:
+            pass
+        info = {"protocol": 1, "sessionNumber": self.session_number, "host": "127.0.0.1", "port": self.port,
+                "processId": _pid(), "key": self.key, "startedAtUtc": self.started.ToString("o"),
+                "bridgeVersion": BRIDGE_VERSION, "tbcBuild": build, "keyRequired": True,
+                "passwordRequired": pw.required()}
+        self.session_file = Path.Combine(SESSIONS_DIR, "%d.json" % _pid())
+        _write_atomic(self.session_file, json.dumps(info, indent=1))
+
     def _on_process_exit(self, sender, args):
-        """AppDomain.ProcessExit handler: stop the server (and so delete the info file) when TBC exits normally."""
+        """AppDomain.ProcessExit handler: stop the server (and so delete the session file) when TBC exits normally."""
         self.stop()
 
     def is_alive(self):
@@ -552,36 +1212,22 @@ class BridgeServer(object):
             return False
 
     def stop(self):
-        """Stop listening and delete the info file. Safe to call more than once; never raises.
-
-        listener.Stop() makes the blocked AcceptTcpClient() in _accept_loop throw, which ends that thread.
-        Open client threads end when the client disconnects or with their next line, which they no longer
-        handle once self.running is False.
-        """
+        """Stop listening and delete the session file (the key dies with it). Safe to call more than once."""
         self.running = False
         try:
             self.listener.Stop()
         except:
             pass
         try:
-            # start() hooked ProcessExit for this instance; unhook it so handlers don't pile up across restarts
             AppDomain.CurrentDomain.ProcessExit -= self._on_process_exit
         except:
             pass
         try:
-            if File.Exists(INFO_FILE):
-                File.Delete(INFO_FILE)
+            if self.session_file and File.Exists(self.session_file):
+                File.Delete(self.session_file)
         except:
             pass
-
-    def _write_info(self):
-        """Write port, token, TBC pid, bridge version and start time (ISO 8601, "o" format) to INFO_FILE.
-
-        File.WriteAllText writes UTF-8 without a BOM; the server reads it with utf-8-sig, so either works.
-        """
-        info = {"port": self.port, "token": self.token, "pid": _pid(),
-                "version": BRIDGE_VERSION, "started": DateTime.Now.ToString("o")}
-        File.WriteAllText(INFO_FILE, json.dumps(info))
+        self.key = None
 
     def _accept_loop(self):
         """Accept-thread body: accept connections until stopped, one background thread per connection."""
@@ -590,7 +1236,6 @@ class BridgeServer(object):
                 client = self.listener.AcceptTcpClient()
             except:
                 break  # listener stopped (stop()) or broken: end the thread
-            # make() binds the current client into the lambda; a bare lambda would see a later loop value.
             def make(c):
                 """Return a thread body that serves connection `c`."""
                 return lambda: self._serve_client(c)
@@ -599,84 +1244,191 @@ class BridgeServer(object):
             t.Start()
 
     def _serve_client(self, client):
-        """Connection-thread body: read request lines and write one reply line each until EOF or stop.
+        """Connection-thread body: ONE request line (at most 1 MiB, within 30 s, strict UTF-8), one reply, close.
 
-        UTF8Encoding(False) = UTF-8 without a BOM, so the first reply doesn't start with a BOM (the server
-        decodes with utf-8-sig anyway). AutoFlush sends each reply as soon as it's written. Blank lines are
-        ignored. Any I/O error just closes the connection.
+        A reply that can't be written because the caller has gone is remembered (finished_after_caller_left), so the
+        MCP server can tell after "outcome unknown" whether a change went in.
         """
         try:
             stream = client.GetStream()
-            enc = UTF8Encoding(False)
-            reader = StreamReader(stream, enc)
-            writer = StreamWriter(stream, enc)
+            stream.ReadTimeout = READ_TIMEOUT_MS
+            reader = StreamReader(stream, UTF8Encoding(False, True))
+            writer = StreamWriter(stream, UTF8Encoding(False))
             writer.AutoFlush = True
-            while self.running:
-                line = reader.ReadLine()
-                if line is None:
-                    break  # client closed the connection
-                if not self.running:
-                    break  # stop() ran while this thread was waiting for the line: don't handle it
-                if not line.strip():
-                    continue
-                writer.WriteLine(self._handle_line(line))
-        except:
-            pass
+            line = self._read_line(reader)
+            if line is None or not self.running or not line.strip():
+                return
+            reply, meta = self._handle_line(line)
+            try:
+                writer.WriteLine(reply)
+            except Exception:
+                if meta:
+                    self._caller_left(meta)
+        except Exception as ex:
+            _log("request refused before it ran: " + _err_text(ex))
+            try:
+                msg = "Request is not valid UTF-8." if "DecoderFallback" in type(ex).__name__ else _err_text(ex)
+                w = StreamWriter(client.GetStream(), UTF8Encoding(False))
+                w.AutoFlush = True
+                w.WriteLine(json.dumps({"id": None, "ok": False, "code": "TBC.INVALID_REQUEST", "error": msg}))
+            except:
+                pass
         finally:
             try:
                 client.Close()
             except:
                 pass
 
-    def _handle_line(self, line):
-        """Parse one request line, check the token, run the handler, return the JSON reply line.
+    def _read_line(self, reader):
+        """One line of at most MAX_REQUEST_CHARS characters, or None at end of stream; longer raises. Read in
+        blocks (a request carrying a panel-engine module is over 100 KB)."""
+        from System.Text import StringBuilder
+        buf = Array.CreateInstance(Char, 65536)
+        sb = StringBuilder()
+        while True:
+            n = reader.Read(buf, 0, buf.Length)
+            if n <= 0:
+                return sb.ToString() if sb.Length else None
+            start = sb.Length
+            sb.Append(buf, 0, n)
+            i = sb.ToString(start, n).find("\n")  # (System.String is Python's str in IronPython: no String(buf, 0, n))
+            if i >= 0:
+                return sb.ToString(0, start + i).rstrip("\r")
+            if sb.Length > MAX_REQUEST_CHARS:
+                raise Exception("Request larger than 1 MiB.")
 
-        Runs on a connection thread. The handler itself runs on the UI thread via the dispatcher (see the module
-        docstring, Threading). Never raises: every failure becomes an ok=false reply carrying the request id
-        (None if the line couldn't even be parsed).
+    def _caller_left(self, meta):
+        self.finished_after_caller_left = (self.finished_after_caller_left + [meta])[-5:]
+        _log("%s (%s) finished after the caller stopped waiting: %s" % (meta["method"], meta["id"], meta["ended"]))
+
+    def _note_activity(self):
+        """A quiet spell ended: show it on the ribbon (TBC has no command line to print to) and in the log."""
+        now = DateTime.UtcNow
+        if self.last_activity is None or (now - self.last_activity).TotalSeconds > QUIET_SPELL_S:
+            _log("an AI assistant is working in this TBC (session %s)" % self.session_number)
+        self.last_activity = now
+        self.active_label = "AI active " + now.ToLocalTime().ToString("HH:mm")
+
+    def _handle_line(self, line):
+        """Parse one request, check the key, the password grant and the AI permission level, run the handler.
+
+        Returns (reply JSON line, meta) where meta {method, id, finished_at, duration_ms, ended, code} describes a
+        request that ran (for finished_after_caller_left), else None. Never raises.
+        Order (as Civil 3D MCP's HandleRawRequestAsync): JSON -> key (a ping without it gets a limited answer) ->
+        activity note -> password grant -> pause / permission level -> handler, with the pause and level checked
+        again when the request's turn on the UI thread comes.
         """
         rid = None
         try:
             req = json.loads(line)
+            if not isinstance(req, dict):
+                raise Exception("a request is one JSON object")
             rid = req.get("id")
-            # Checked before anything else, so a request without the session token can't run anything.
-            if req.get("token") != self.token:
-                return json.dumps({"id": rid, "ok": False, "error": "invalid token"})
             method = req.get("method", "")
             params = req.get("params") or {}
+            if not isinstance(params, dict):
+                raise Exception("params must be an object")
+            presented = req.get("auth") or req.get("token")
+            if not (self.key and _same(presented, self.key)):
+                perms, pw = _state()
+                if method == "ping":
+                    return json.dumps({"id": rid, "ok": True, "result": {
+                        "pong": True, "authorized": False, "session_number": self.session_number, "port": self.port,
+                        "bridge_version": BRIDGE_VERSION, "password_required": pw.required(),
+                        "note": "This TBC session only accepts requests that carry its session key. The MCP server "
+                                "reads it from %s; update and restart the MCP server if it doesn't, or turn the AI "
+                                "connection off and on in TBC." % SESSIONS_DIR}}), None
+                return json.dumps({"id": rid, "ok": False, "code": "TBC.AUTH_REQUIRED", "error":
+                                   "This TBC session only accepts requests that carry its session key. The MCP server "
+                                   "reads the key from the session file in %s; if this keeps happening, update and "
+                                   "restart the MCP server, or turn the AI connection off and on in TBC." % SESSIONS_DIR}), None
+            if method != "ping":
+                self._note_activity()
+            perms, pw = _state()
+            if method not in ("ping", "unlock_session") and not pw.granted(req.get("grant")):
+                return json.dumps({"id": rid, "ok": False, "code": "TBC.PASSWORD_REQUIRED", "error":
+                                   "This TBC session has a password (set on its TBC MCP ribbon tab). Ask the user for "
+                                   "it, then call tbc_session action=unlock with it. Nothing was run."}), None
+            intent = _intent(method, params)
+            refusal = perms.refusal(method, intent)
+            if refusal:
+                return json.dumps({"id": rid, "ok": False, "code": refusal[0], "error": refusal[1]}), None
             # Only attributes named h_<method> are reachable, so helper methods on TbcHandlers can't be called.
             fn = getattr(self.handlers, "h_" + method, None)
             if fn is None:
-                return json.dumps({"id": rid, "ok": False, "error": "unknown method: " + method})
+                return json.dumps({"id": rid, "ok": False, "code": "TBC.METHOD_NOT_FOUND",
+                                   "error": "unknown method: " + method}), None
             if getattr(fn, "async_ui", False) and self.dispatcher is not None:
-                # fire-and-forget on the UI thread (e.g. commands that open dialogs)
-                self.dispatcher.BeginInvoke(DispatcherPriority.Background, Action(lambda: _safe_call(fn, params)))
-                return json.dumps({"id": rid, "ok": True, "result": {"queued": True}})
-            # `box` carries the result or the error out of work(), which runs on the UI thread. Exceptions are caught
-            # inside work() so they come back here as data instead of being raised by Dispatcher.Invoke.
+                # fire-and-forget on the UI thread (e.g. commands that open dialogs); the level is checked again there
+                def later():
+                    if perms.refusal(method, intent) is None:
+                        _safe_call(fn, params)
+                self.dispatcher.BeginInvoke(DispatcherPriority.Background, Action(later))
+                return json.dumps({"id": rid, "ok": True, "result": {"queued": True}}), None
             box = {}
+            started = DateTime.UtcNow
             def work():
-                """Run the handler (on the UI thread) and store its result, or the error text and traceback, in box."""
+                """Run the handler (on the UI thread) and store its result, or the error, in box."""
+                again = perms.refusal(method, intent)  # the user may have paused or lowered the level meanwhile
+                if again:
+                    box["refused"] = again
+                    return None
+                self.current = {"method": method, "id": rid, "since": DateTime.UtcNow}
                 try:
                     box["result"] = fn(params)
+                except CodedError as ex:
+                    box["coded"] = (ex.code, str(ex))
                 except Exception as ex:
                     box["error"] = _err_text(ex)
                     box["traceback"] = traceback.format_exc()
+                finally:
+                    self.current = None
                 return None
             if self.dispatcher is not None:
-                # Background priority: run only when TBC's UI thread has nothing more important to do, instead of
-                # the default Send priority, which can cut into TBC's own graphics/redraw work mid-way.
-                # Func[Object](work) wraps the Python function in a .NET delegate for Invoke. Invoke blocks this
-                # connection thread until work() has finished on the UI thread.
+                # Background priority: run only when TBC's UI thread has nothing more important to do. Invoke blocks
+                # this connection thread until work() has finished on the UI thread.
                 self.dispatcher.Invoke(DispatcherPriority.Background, Func[Object](work))
             else:
                 work()
+            self.answered += 1
+            meta = {"method": method, "id": rid, "finished_at": DateTime.UtcNow.ToString("o"),
+                    "duration_ms": int((DateTime.UtcNow - started).TotalMilliseconds), "ended": "completed", "code": None}
+            if "refused" in box:
+                return json.dumps({"id": rid, "ok": False, "code": box["refused"][0], "error": box["refused"][1]}), None
+            if "coded" in box:
+                return json.dumps({"id": rid, "ok": False, "code": box["coded"][0], "error": box["coded"][1]}), None
             if "error" in box:
-                return json.dumps({"id": rid, "ok": False, "error": box["error"], "traceback": box.get("traceback")})
+                meta["ended"], meta["code"] = "error", "TBC.ERROR"
+                return json.dumps({"id": rid, "ok": False, "code": "TBC.ERROR", "error": box["error"],
+                                   "traceback": box.get("traceback")}), meta
             # jsonable() turns .NET values (UInt32, Point3D, enums, collections ...) into JSON-safe Python values.
-            return json.dumps({"id": rid, "ok": True, "result": jsonable(box.get("result"))})
+            return json.dumps({"id": rid, "ok": True, "result": jsonable(box.get("result"))}), meta
         except Exception as ex:
-            return json.dumps({"id": rid, "ok": False, "error": _err_text(ex), "traceback": traceback.format_exc()})
+            return json.dumps({"id": rid, "ok": False, "code": "TBC.INVALID_REQUEST", "error": _err_text(ex),
+                               "traceback": traceback.format_exc()}), None
+
+
+def _remove_stale_sessions():
+    """Delete session files whose process has gone, or whose pid is now some other program (a reused pid)."""
+    if not Directory.Exists(SESSIONS_DIR):
+        return
+    from System.Diagnostics import Process
+    for f in Directory.GetFiles(SESSIONS_DIR, "*.json"):
+        name = Path.GetFileNameWithoutExtension(f)
+        try:
+            pid = int(name)
+        except:
+            continue
+        stale = False
+        try:
+            stale = Process.GetProcessById(pid).ProcessName != "TrimbleBusinessCenter"
+        except:
+            stale = True
+        if stale:
+            try:
+                File.Delete(f)
+            except:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -964,8 +1716,37 @@ class TbcHandlers(object):
 
     # ----- read ------------------------------------------------------------
     def h_ping(self, p):
-        """Health check (works without a project). Returns {pong, bridge_version, in_tbc, import_errors}."""
-        return {"pong": True, "bridge_version": BRIDGE_VERSION, "in_tbc": IN_TBC, "import_errors": _IMPORT_ERRORS}
+        """Health check (works without a project; a request without the key gets a limited answer, see
+        BridgeServer._handle_line). Returns {pong, authorized, bridge_version, in_tbc, import_errors, session_number,
+        port, password_required, ai_permissions {level, paused, allows, source}, tbc_build, bridge_file_sha256,
+        current (the request running now), finished_after_caller_left (last 5), last_activity, answered}."""
+        perms, pw = _state()
+        srv = AppDomain.CurrentDomain.GetData(INSTANCE_KEY)
+        r = {"pong": True, "authorized": True, "bridge_version": BRIDGE_VERSION, "in_tbc": IN_TBC,
+             "import_errors": _IMPORT_ERRORS, "password_required": pw.required(),
+             "ai_permissions": perms.describe(), "bridge_file_sha256": _macro_file_hash()}
+        try:
+            from System.Diagnostics import Process, FileVersionInfo
+            r["tbc_build"] = str(FileVersionInfo.GetVersionInfo(Process.GetCurrentProcess().MainModule.FileName).ProductVersion)
+        except:
+            pass
+        if srv is not None:
+            # getattr: the slot may still hold a bridge 0.2.0 instance (macro updated without restarting TBC)
+            r["session_number"], r["port"] = getattr(srv, "session_number", None), getattr(srv, "port", None)
+            r["answered"] = getattr(srv, "answered", None)
+            last = getattr(srv, "last_activity", None)
+            r["last_activity"] = last.ToString("o") if last else None
+            cur = getattr(srv, "current", None)
+            if cur and cur.get("method") != "ping":
+                r["current"] = {"method": cur["method"], "id": cur["id"],
+                                "seconds": round((DateTime.UtcNow - cur["since"]).TotalSeconds, 1)}
+            r["finished_after_caller_left"] = list(getattr(srv, "finished_after_caller_left", []))
+        return r
+
+    def h_unlock_session(self, p):
+        """Unlock this session with the password the user set on the ribbon. Params: password.
+        Returns {unlocked, grant}; wrong / locked / none set -> a coded refusal (TBC.PASSWORD_WRONG ...)."""
+        return _state()[1].unlock(p.get("password"))
 
     def h_project_info(self, p):
         """Facts about the open project. No params.
@@ -1383,6 +2164,7 @@ class TbcHandlers(object):
             if name in globals():
                 ns[name] = globals()[name]
         code = p["code"]
+        rollback = bool(p.get("rollback"))
         # print() output is captured by swapping sys.stdout; restored in `finally` even if the code raises.
         buf = StringIO()
         old = sys.stdout
@@ -1391,10 +2173,18 @@ class TbcHandlers(object):
             def run():
                 """Compile and run the code in ns ("<mcp>" is the file name shown in tracebacks)."""
                 exec(compile(code, "<mcp>", "exec"), ns)
-            if prj is not None and p.get("transaction", True):
+            if prj is not None and rollback:
+                # A query (execute_python read_only=true, a saved read script): run inside a transaction that is never
+                # committed, so whatever the code changed in the project is rolled back and no undo step is added
+                with TransactMethodCall(prj.TransactionCollector) as guard:
+                    run()
+            elif prj is not None and p.get("transaction", True):
                 self.transact(prj, "MCP: python", run)
             else:
                 run()
         finally:
             sys.stdout = old
-        return {"stdout": buf.getvalue()[-20000:], "result": jsonable(ns.get("result"), 3)}
+        out = {"stdout": buf.getvalue()[-20000:], "result": jsonable(ns.get("result"), 3)}
+        if rollback:
+            out["rolled_back"] = prj is not None
+        return out

@@ -54,7 +54,9 @@ their panels the way you would, and keeps getting smarter with every session.
   of popups instead of guessing.
 - **Little install fuss.** Python's standard library plus one small package (`zstandard`) on the outside, one macro
   file on the inside.
-- **A status light on the ribbon.** The MCP Bridge button glows green while the bridge is running and red when it's off.
+- **You stay in control, on TBC's ribbon.** A **TBC MCP** tab turns the AI connection on and off (with a status
+  light), sets what the AI may do (Read only, Edit, Edit + Python, or Pause) and can require a password. Each TBC
+  window is its own numbered session with its own key, so only your MCP server can drive it.
 
 ---
 
@@ -67,7 +69,7 @@ Model Context Protocol to your AI client.
 ```mermaid
 flowchart LR
     A["AI client<br/>Claude Code · Claude Desktop · any MCP client"] -- "MCP over stdio" --> B["tbc_mcp_server.py<br/>Python 3.12 + zstandard"]
-    B -- "JSON + session token<br/>127.0.0.1:47821" --> C["TbcMcpBridge macro<br/>IronPython 3.4 inside TBC"]
+    B -- "JSON + session key<br/>127.0.0.1:47821-47830" --> C["TbcMcpBridge macro + TBC MCP ribbon tab<br/>IronPython 3.4 inside TBC"]
     C -- "TBC SDK on the UI thread" --> D[("Open TBC project")]
     B --> K[("knowledge\ (built in, read only)<br/>preferences · skills · lessons<br/>panel layouts · scripts")]
     B <--> T[("Documents\Project Knowledge\tbc<br/>what it learned on this PC")]
@@ -94,7 +96,7 @@ About 10 minutes, once per computer.
 | What | Version |
 |---|---|
 | Windows | 10 or 11, with admin rights for one step |
-| Trimble Business Center | **2026.10** (v44); other releases may need new knowledge, see [TBC versions](#tbc-versions) |
+| Trimble Business Center | **2026.10** (v44), also checked on **2026.20.1** (v45); other releases may need new knowledge, see [TBC versions](#tbc-versions) |
 | Python | **3.12** ([python.org](https://www.python.org/downloads/), tick "Add python.exe to PATH" and keep the "py launcher") |
 | Python package | `zstandard` (reads the text stored in the project databases; installed in Step 2) |
 | An MCP client | [Claude Code](https://claude.com/claude-code), Claude Desktop, or any other MCP-capable AI app |
@@ -133,8 +135,11 @@ powershell -ExecutionPolicy Bypass -File install_macro.ps1
 ```
 
 Windows asks for administrator permission: this copies one file to `C:\ProgramData\Trimble\MacroCommands3\MCP`,
-which normal users can't write to. **Restart TBC** afterwards. To remove it later, run the same command with
-`-Uninstall` on the end.
+which normal users can't write to, and adds **TBC MCP bridge macro** to Windows **Settings > Apps**. **Restart TBC**
+afterwards. To remove it later, uninstall it from Settings > Apps, or run the same command with `-Uninstall` on the end.
+
+Update the macro and the MCP server together: bridge 0.3 needs server 0.6 (its session key), and `bridge_status`
+says when the two don't match.
 
 ### Step 4 - Connect your AI app
 
@@ -153,18 +158,31 @@ to `claude_desktop_config.json`, with the path changed to your folder. Restart C
 ### Step 5 - Switch on the bridge and check
 
 1. Open TBC and a project (use a copy of a project the first time).
-2. Click **Macros > MCP > MCP Bridge**. The button turns green: **MCP Bridge ON**.
+2. On the **TBC MCP** ribbon tab, click **AI Connection** (or **Macros > MCP > MCP Bridge**, which does the same).
+   It turns green: **AI Connection: ON**, with **Session 1 - port 47821** under it.
 
 | Light | Meaning |
 |---|---|
-| 🟢 **MCP Bridge ON** | bridge running, AI can connect |
-| 🔴 **MCP Bridge OFF** | stopped (click to start) |
+| 🟢 **AI Connection: ON** | the AI can connect to this TBC window |
+| 🔴 **AI Connection: OFF** | stopped (click to start); it is off every time TBC starts |
 
-3. In your AI app, ask: *"Run bridge_status."* You should see the bridge version, your TBC release and build
-   (e.g. 2026.10 / 44.0.9666.28609) and a summary of your license.
+3. In your AI app, ask: *"Run bridge_status."* You should see the bridge and server versions, the session, what the
+   AI may do, your TBC release and build (e.g. 2026.20.1 / 45.0.9803.16393) and a summary of your license.
 
-That's it. The light is checked against the real bridge, so green really means connected; it resets itself when
-TBC restarts.
+That's it. The light is checked against the real bridge every 2 seconds, so green really means connected; it resets
+itself when TBC restarts.
+
+### The TBC MCP ribbon tab
+
+| Group | What's in it |
+|---|---|
+| **AI Connection** | **AI Connection: ON / OFF** with its light; the session line (**Session 1 - port 47821**, and *AI active HH:MM* once an AI has worked); **Details** (what it is doing now); **About** (version, maintainer, MIT licence) |
+| **AI Permissions** | the line **AI may: ...** with a light; **Read only**, **Edit**, **Edit + Python**; **Pause AI / Resume AI** |
+| **Password (optional)** | type a password and press Enter; **Password: ••••** with **Show/Hide** and **Clear** |
+
+Each TBC window that turns the connection on is a numbered session on its own port (Session 1 on 47821 up to
+Session 10 on 47830). With one, the AI uses it by itself; with several, it asks you which number and switches with
+`tbc_session`.
 
 ### Updating
 
@@ -183,12 +201,36 @@ old notes file (`projects\<job>.json`) is moved into the job's database the firs
 
 ### The routine
 
-1. Open TBC and your project, click **MCP Bridge** (green).
+1. Open TBC and your project, click **AI Connection** on the **TBC MCP** tab (green).
 2. Talk to your AI in plain language. It reads the project, runs TBC commands, fills in panels and checks the result.
-3. When you're done, click **MCP Bridge** again (red) or just close TBC - the AI server shuts itself down with TBC.
+3. When you're done, click **AI Connection** again (red) or just close TBC - the AI server shuts itself down with TBC.
 
-The first time in each chat the AI reads its operating rules (`working_safely_in_tbc`) and your license summary, so
-it knows what it may do and which commands your license includes.
+The first time in each chat the AI reads its operating rules (`working_safely_in_tbc`, which also brings your
+preferences, the suite's practices and your own skills) and your license summary, so it knows what it may do and
+which commands your license includes.
+
+### Staying in control
+
+Several layers decide what the AI may do. The first ones are yours, on the ribbon.
+
+- **The connection** is off until you turn it on, per TBC window. Turning it on makes a random session key, kept in a
+  session file in your Windows profile (`%LOCALAPPDATA%\TBC-MCP\sessions`); every request must carry it, so only an
+  MCP server running as you can drive TBC. Turning it off deletes the key.
+- **AI Permissions**, enforced inside TBC by the bridge (no setting on the AI side gets around them):
+  - **Read only**: the AI may read (and run Python that is always rolled back); nothing in the project may change.
+  - **Edit**: the dedicated tools and TBC's own commands may change the project; Python that changes it is refused.
+  - **Edit + Python**: everything (the default).
+  - **Pause**: everything stops except `bridge_status`, until you resume. Work already queued is stopped too.
+  The setting is kept for your Windows user (`%LOCALAPPDATA%\TBC-MCP\ai-permissions.json`); a damaged file falls back
+  to Read only. Your own clicks in TBC are never limited.
+- **Optional password.** With a password set on the ribbon, an AI must unlock the session once (`tbc_session
+  action=unlock`, with the password you give it). Five wrong tries block unlocking for a minute. It is stored
+  encrypted for your Windows user (DPAPI). A password typed into a chat stays in that chat's history.
+- **A failed call says whether it ran** (`outcome`): `not_started` (nothing changed), `failed` (TBC reported an error)
+  or `unknown` (no answer came back: the AI checks the project before anything else, never just resends).
+- **The safety layer** below (license check, pacing, popups, deletes the TBC way) works at every level.
+- **These are guardrails, not a security boundary**: a program running under your own Windows account could still
+  read the session key. Work on copies of important projects.
 
 ### Things to ask
 
@@ -252,11 +294,13 @@ Coordinates use the project's display units (x = easting, y = northing) unless y
 identified by their integer `serial`.
 
 <details open>
-<summary><b>Project and data</b> (10 tools)</summary>
+<summary><b>Connection, project and data</b> (12 tools)</summary>
 
 | Tool | What it does |
 |---|---|
-| `bridge_status` | connection, bridge version, TBC release/build and license summary |
+| `bridge_status` | connection, session, bridge and server versions (and a warning when they don't match), what the AI may do, TBC release/build and license summary |
+| `tbc_session` | the TBC windows with the AI connection on (`list`), choose one (`use`), unlock a password-protected one (`unlock`) |
+| `tbc_report` | read the rest of an answer that was too big to send at once (kept for an hour) |
 | `project_info` | project name, file, display units, point and layer counts, unsaved-changes flag |
 | `list_entities` | objects in the project, filterable by layer and type |
 | `get_entity` | full details of one object, including linestring vertices and effective elevations |
@@ -322,7 +366,7 @@ identified by their integer `serial`.
 | `tbc_memory` | record and read lessons |
 | `tbc_script` | save and run parameterised IronPython scripts |
 | `tbc_help` | search and read TBC's installed help (~3,500 topics), offline |
-| `search_sdk_docs` | search the Trimble Macros SDK reference |
+| `search_sdk_docs` | search the Trimble Macros SDK reference; where the SDK isn't installed (TBC 2026.20 setups), the types and members of the running TBC's own assemblies |
 
 </details>
 
@@ -341,7 +385,7 @@ identified by their integer `serial`.
 
 | Tool | What it does |
 |---|---|
-| `execute_python` | run IronPython inside TBC with the SDK loaded; turn off with `TBC_MCP_ALLOW_PYTHON=0` |
+| `execute_python` | run IronPython inside TBC with the SDK loaded; `read_only=true` runs it as a query that is always rolled back (allowed at every AI permission level); code that changes the project needs **Edit + Python** on the ribbon; turn the tool off with `TBC_MCP_ALLOW_PYTHON=0` |
 
 </details>
 
@@ -363,7 +407,12 @@ TBC is a big, busy application. These guardrails are built into the tools, so ev
 | **Deletes the TBC way** | Deletion always goes through TBC's own Delete command, and never removes an import's record (that broke the next import). |
 | **Version aware** | Knowledge carries the TBC release it was verified on; newer releases get added sections, nothing older is deleted. |
 | **Privacy first** | Screenshots capture TBC only and are refused when another window covers it. |
-| **Local only** | The bridge listens on 127.0.0.1 with a fresh token each session, and shuts down with TBC. |
+| **Local only** | The bridge listens on 127.0.0.1 only, one request per connection (at most 1 MiB, within 30 s), and shuts down with TBC. |
+| **Session key** | Every request carries the key of its TBC window's session (a fresh random key each time you turn it on, in your Windows profile); without it nothing runs. |
+| **AI Permissions and Pause** | The level you set on the ribbon is checked inside TBC when a request arrives and again when its turn comes. |
+| **Optional password** | Unlocked once per chat; five wrong tries lock it for a minute. |
+| **Says whether it ran** | Every failed call carries an error code and an `outcome` (not_started / failed / unknown), and advice when the same call keeps failing. |
+| **Big answers fit** | An answer over about 48 KB is cut (lists halved, `cut_lists` says what) and kept for `tbc_report`, so it can't flood the AI's context. |
 | **Undo friendly** | API edits are single undo steps. |
 
 ---
@@ -382,7 +431,7 @@ experienced. It lives in two layers with the same layout:
 
 | Where | What lives there | Tool |
 |---|---|---|
-| `preferences.json` | your standing rules, **included in the instructions every AI receives** | `tbc_preferences` |
+| `preferences.json` | your standing rules, **given to every AI with `working_safely_in_tbc`**, which it reads first in every chat | `tbc_preferences` |
 | `skills\**\*.skill.md` | step-by-step recipes verified against real projects; start with `basics\working_safely_in_tbc` | `tbc_skills` |
 | `memory\lessons.jsonl` | gotchas and facts; the ones for a command pop up when it opens or when code uses it | `tbc_memory` |
 | `commands\*.json` | the layout of every command panel opened so far | automatic |
@@ -399,8 +448,15 @@ It follows the same rules as Civil 3D MCP and Project Analyzer: **add, never del
 ids; the same entry is never stored twice; files are written whole (temp file, then rename), so a crash never
 leaves half a file; and the AI asks you before it saves anything. Two AI chats can save at the same time: each change
 holds a lock file, so neither loses the other's. `preferences.json`, `lessons.jsonl` and the shared
-`practices.json` keep their last 3 versions as `.bak1`..`.bak3` before they are rewritten, and a damaged line in
-`lessons.jsonl` is skipped (and counted) instead of breaking the lessons.
+`practices.json` keep their last 3 versions in a `<name>.backups` folder next to them (`preferences 2026-12-18
+143005.json`, the same naming Civil 3D MCP uses) before they are rewritten; a skill is copied to `skills\_archive`
+before it is replaced or a release section is added; and a damaged line in `lessons.jsonl` is skipped (and counted)
+instead of breaking the lessons.
+
+**Why preferences aren't in the server instructions any more:** Claude Code keeps only the first 4,096 characters of
+a server's instructions, and with your preferences and the practices they were over 9,000, so the end was cut off.
+The instructions are now the core rules only (about 3 KB, checked by a test), and `working_safely_in_tbc` brings
+your preferences, the practices and your own skills (`for_this_user`), as in Civil 3D MCP.
 
 ### No job data in the repository
 
@@ -562,6 +618,12 @@ releases, so the knowledge base is versioned, and the rule is simple: **add, nev
 
 Search results and skill reads carry a `version_note` whenever the running TBC isn't a release the item was verified on.
 
+**TBC 2026.20.1 (build 45.0.9803.16393), checked 2026-12-18:** the bridge, reading, creating points (both ways),
+command panels, TBC's Delete command, the Export pane, help and screenshots work as on 2026.10. Two things differ:
+the setup no longer installs the Macros SDK (so `search_sdk_docs` searches the running TBC's own assemblies
+instead), and the release shows as `2026.20.1`, so knowledge verified on 2026.10 carries a version note until it is
+checked again.
+
 ---
 
 ## Tested tab by tab
@@ -601,9 +663,11 @@ All settings are optional environment variables.
 | `TBC_MCP_COMMAND_GAP` | `2.5` | minimum seconds between command launches |
 | `TBC_MCP_KNOWLEDGE_DIR` | `<shared folder>\tbc` | where what the AI learns about driving TBC is saved (the built-ins in `knowledge\` are always read too) |
 | `PROJECT_KNOWLEDGE_DIR` | `Documents\Project Knowledge` | the suite's shared folder (`CIVIL3D_KNOWLEDGE_DIR`, its earlier name, still works; an existing `Documents\Civil3DMcp-KnowledgeBase` is used as it is until you rename it to `Project Knowledge`): project databases, `practices.json` and (by default) TBC's learned know-how; set it the same for all three tools, on a local disk |
-| `TBC_MCP_USER_DIR` | `%LOCALAPPDATA%\TBC-MCP` | private per-user folder for license profiles |
-| `TBC_MCP_INFO` | `%TEMP%\tbc_mcp_bridge.json` | where the server looks for the bridge's port and token; for tests with a stand-in bridge only (the macro in TBC always writes to `%TEMP%`) |
-| `TBC_MCP_PORT` / `TBC_MCP_TOKEN` | from the info file | connect to a bridge manually |
+| `TBC_MCP_USER_DIR` | `%LOCALAPPDATA%\TBC-MCP` | private per-user folder for license profiles (the bridge keeps its session files, AI permissions, password and log there too) |
+| `TBC_MCP_SESSIONS_DIR` | `%LOCALAPPDATA%\TBC-MCP\sessions` | where the server reads the session files; for tests only |
+| `TBC_MCP_MAX_INLINE_KB` | `48` | answers larger than this are cut and kept for `tbc_report` |
+| `TBC_MCP_INFO` | `%TEMP%\tbc_mcp_bridge.json` | bridge 0.2.0's info file, read only when no session file exists (an older macro keeps working until it is reinstalled); for tests with a stand-in bridge |
+| `TBC_MCP_PORT` / `TBC_MCP_TOKEN` | from the session file | connect to a bridge manually (port and session key) |
 | `TBC_HELP_DIR` | installed TBC help | location of TBC's HTML help |
 | `TBC_SDK_DOCS` | `C:\Program Files (x86)\Trimble\Macros SDK` | location of the Macros SDK docs |
 
@@ -611,11 +675,28 @@ All settings are optional environment variables.
 
 ## Troubleshooting
 
-**"TBC bridge is not running"**
-- Open a project and click **Macros › MCP › MCP Bridge** until the light is green.
+**"No TBC window has the AI connection on" / "TBC bridge is not running"**
+- Click **AI Connection** on the **TBC MCP** tab (or **Macros › MCP › MCP Bridge**) until the light is green. It is
+  off every time TBC starts.
 
-**The MCP Bridge button is missing**
-- Run `install_macro.ps1` again (it needs admin), then restart TBC.
+**The TBC MCP tab or the MCP Bridge button is missing**
+- Run `install_macro.ps1` again (it needs admin), then restart TBC. The tab appears a moment after TBC has started.
+
+**`TBC.PERMISSION_DENIED`**: the AI Permissions level on the ribbon doesn't allow that (Read only, or Edit for Python
+that changes the project). Nothing ran. Raise the level if you want the change; the AI is told not to work around it.
+
+**`TBC.PAUSED`**: you paused the AI on the ribbon. Nothing ran. Click **Resume AI**.
+
+**`TBC.PASSWORD_REQUIRED`**: the session has a password. Give it to the AI (it calls `tbc_session action=unlock`), or
+**Clear** it on the ribbon.
+
+**`TBC.SESSION_REQUIRED`**: several TBC windows have the connection on. Tell the AI which session number (shown on
+the TBC MCP tab) to work in.
+
+**`TBC.AUTH_REQUIRED`** or **bridge_status shows a `version_warning`**: the macro in TBC and the MCP server are from
+different releases. Install both from the same release (`install_macro.ps1`, restart TBC, restart your AI app).
+
+**An answer says it was cut** (`truncated: true`): the rest is kept for an hour; the AI reads it with `tbc_report`.
 
 **A command is refused as unlicensed**
 - That's the license check doing its job. `tbc_license` shows which feature the command needs.
@@ -657,8 +738,9 @@ All settings are optional environment variables.
 | `tbc_macro\TbcMcpBridge.py` | the bridge macro that runs inside TBC |
 | [`docs\ARCHITECTURE.md`](docs/ARCHITECTURE.md) | how it all works inside: the pieces, the life of a tool call, the bridge, the safety layer, both knowledge bases, tests, release and known issues |
 | [`CLAUDE.md`](CLAUDE.md) | the guide for whoever changes the code (AI or person): layout, checks, rules, adding a tool |
-| `mcp_server\tbc_mcp_server.py` | the MCP server (39 tools) |
-| `mcp_server\ipy\` | code sent into TBC on each call: panel engine, view, license, import/export |
+| `mcp_server\tbc_mcp_server.py` | the MCP server (41 tools) |
+| `mcp_server\sessions.py`, `answers.py` | which TBC window to talk to and with which key; outcomes, failure advice and cutting big answers |
+| `mcp_server\ipy\` | code sent into TBC on each call: panel engine, view, license, import/export, live API lookup |
 | `mcp_server\knowledge.py`, `projects.py`, `practices.py`, `tbc_help.py` | TBC know-how (built-in + learned), the suite's project database, its good practices, and the offline help reader |
 | `mcp_server\project-db.sql` | the project database's table layout, a copy of Project Analyzer's `schema\project-db.sql` |
 | `tests\` | live usage suites on throwaway objects (`cad_edit_tests.py`, `survey_cogo_tests.py`, `linework_tests.py`, `drafting_tests.py`, `home_tests.py`, `selection_tests.py`), the ribbon-tab surveyor (`tab_survey.py` + `write_tab_skill.py`), smoke tests (`test_watchdog.py`, `test_project_knowledge.py`, `test_knowledge_split.py`, `test_knowledge_audit.py` and `test_server_fixes.py` offline, on the made-up job in `tests\fixtures\`, `test_mcp_stdio.py`, `test_v2_e2e.py`) and shared helpers in `tbc_testkit.py` |

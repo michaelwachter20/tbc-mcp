@@ -14,11 +14,12 @@ WHAT THIS FILE IS
 ARCHITECTURE
   AI client
     -> MCP (JSON-RPC 2.0, one JSON object per line on stdin/stdout)                    -> this server
-    -> TCP to 127.0.0.1:<port>, one JSON line per request carrying the session token   -> TbcMcpBridge macro
+    -> TCP to 127.0.0.1:<port>, one JSON line per request carrying the session key     -> TbcMcpBridge macro
        (tbc_macro/TbcMcpBridge.py, IronPython 3.4 running inside TBC)
     -> TBC SDK calls, run on TBC's UI thread at Dispatcher "Background" priority       -> the open TBC project
-  Socket request : {"id": n, "token": "...", "method": "<bridge h_<method>>", "params": {...}}
-  Socket answer  : {"id": n, "ok": true, "result": ...}  or  {"id": n, "ok": false, "error": "...", "traceback": "..."}
+  Socket request : {"id": "<request id>.<n>", "auth": "<key>", "token": "<key>", "grant"?: "...",
+                    "method": "<bridge h_<method>>", "params": {...}}
+  Socket answer  : {"id", "ok": true, "result": ...}  or  {"id", "ok": false, "code": "TBC.<CODE>", "error", "traceback"?}
   call_bridge() opens one short-lived TCP connection per request. The bridge's run_command is fire-and-forget
   (it answers {"queued": true} at once and runs the command later on the UI thread), every other method waits
   for its result.
@@ -36,14 +37,16 @@ ARCHITECTURE
     practices.py (PR)  engineering practice true on every job: <shared>/practices.json, shared by the suite
     tbc_help.py (HELP) TBC's installed HTML help, read offline
 
-HOW THE BRIDGE IS FOUND
-  When the user clicks Macros > MCP > 'MCP Bridge' in TBC, the macro binds a loopback port (47821, or one of the
-  next 9 if that is taken), makes a fresh random token and writes {"port", "token", "pid", "version", "started"}
-  to the info file %TEMP%\\tbc_mcp_bridge.json (TBC_MCP_INFO changes where THIS server looks, for tests with a
-  stand-in bridge; the macro itself always writes to %TEMP%). bridge_endpoint() reads that
-  file on EVERY call, so a restarted bridge with a new port/token is picked up without restarting this server,
-  and it checks that the recorded TBC pid is still alive. TBC_MCP_PORT + TBC_MCP_TOKEN bypass the file (and the
-  watchdog) for a manually started bridge.
+HOW THE BRIDGE IS FOUND (sessions.py; as Civil 3D MCP 3.x)
+  When the user turns the AI connection on (TBC MCP ribbon tab > AI Connection, or Macros > MCP > MCP Bridge), the
+  bridge 0.3.0 macro binds the first free loopback port of 47821-47830 (session number = port - 47820), makes a
+  random 64-hex key and writes %LOCALAPPDATA%\\TBC-MCP\\sessions\\<TBC pid>.json. bridge_endpoint() resolves the
+  session on EVERY call: the one chosen with tbc_session action=use, else the only one running (several ->
+  TBC.SESSION_REQUIRED, nothing sent), else bridge 0.2.0's %TEMP%\\tbc_mcp_bridge.json (TBC_MCP_INFO), so an old
+  macro keeps working until it is reinstalled. A restarted bridge with a new port/key is picked up without
+  restarting this server; dead pids are skipped. TBC_MCP_PORT + TBC_MCP_TOKEN bypass the files (and the watchdog)
+  for a manually started bridge. The bridge enforces the AI permission level and an optional password the user set
+  on the ribbon; every request says what it does (bridge_intent).
 
 SECTIONS (in file order)
   1. configuration constants read from the environment, log()

@@ -11,8 +11,11 @@
 #
 # What it does:
 #   install    creates C:\ProgramData\Trimble\MacroCommands3\MCP, copies tbc_macro\TbcMcpBridge.py into it,
-#              creates an empty MCP.dict there and gives the local Users group Modify rights on that folder
-#   uninstall  deletes the whole MCP folder (nothing else under MacroCommands3 is touched)
+#              creates an empty MCP.dict there and gives the local Users group Modify rights on that folder, keeps
+#              a copy of this script in C:\ProgramData\TBC-MCP and adds "TBC MCP bridge macro" to Windows
+#              Settings > Apps (as Civil 3D MCP's installer does), so it can be removed from there too
+#   uninstall  deletes the whole MCP folder, C:\ProgramData\TBC-MCP and the Apps entry (nothing else under
+#              MacroCommands3 is touched; the AI settings, session files and log in %LOCALAPPDATA%\TBC-MCP are kept)
 # How: when not already elevated, the script starts a second copy of itself as administrator (UAC prompt),
 # waits for it and reports the result; the elevated copy does the actual work.
 # Exit code: 0 on success, 1 when the UAC prompt was cancelled or the elevated copy failed (its exit code is
@@ -21,6 +24,10 @@ param([switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
 $dest = "C:\ProgramData\Trimble\MacroCommands3\MCP"
 $src = Join-Path $PSScriptRoot "tbc_macro\TbcMcpBridge.py"
+$appKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TbcMcpBridge"
+# A copy of this script for uninstalling from Settings > Apps, OUTSIDE TBC's macro folder (TBC would look at
+# anything put in there)
+$keep = Join-Path $env:ProgramData "TBC-MCP"
 
 # is this process running with administrator rights (the elevated token)?
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -43,7 +50,12 @@ if (-not $isAdmin) {
     if ($Uninstall) { Write-Host "Removed $dest" -ForegroundColor Green }
     elseif (Test-Path (Join-Path $dest "TbcMcpBridge.py")) {
         Write-Host "Installed to $dest" -ForegroundColor Green
-        "Restart TBC; the macro shows up as Macros > MCP > 'MCP Bridge'."
+        if (Get-Process TrimbleBusinessCenter -ErrorAction SilentlyContinue) {
+            Write-Host "TBC is running: close it and start it again to load the new macro." -ForegroundColor Yellow
+        }
+        "After TBC starts, a 'TBC MCP' ribbon tab appears (AI Connection, AI Permissions, Password); the macro is"
+        "also under Macros > MCP > 'MCP Bridge'. The AI connection is off every time TBC starts."
+        "Update the MCP server to the same release (a 0.3 bridge needs a 0.6 server) and restart your AI app."
     }
     exit 0
 }
@@ -52,9 +64,24 @@ if (-not $isAdmin) {
 try {
     if ($Uninstall) {
         if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+        if (Test-Path $appKey) { Remove-Item -Recurse -Force $appKey }
+        if (Test-Path $keep) { Remove-Item -Recurse -Force $keep }
     } else {
         New-Item -ItemType Directory -Force $dest | Out-Null
         Copy-Item $src $dest -Force
+        # A copy of this script, so uninstalling from Settings > Apps works after the zip is gone
+        New-Item -ItemType Directory -Force $keep | Out-Null
+        if ($PSCommandPath -ne (Join-Path $keep "install_macro.ps1")) { Copy-Item $PSCommandPath $keep -Force }
+        $ver = (Select-String -Path $src -Pattern '^BRIDGE_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+        New-Item -Path $appKey -Force | Out-Null
+        $cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$keep\install_macro.ps1`" -Uninstall"
+        foreach ($kv in @(@('DisplayName', 'TBC MCP bridge macro'), @('DisplayVersion', $ver), @('Publisher', 'TBC MCP'),
+                          @('InstallLocation', $dest), @('Comments', 'Lets an AI assistant (MCP) work in Trimble Business Center on this PC.'),
+                          @('UninstallString', $cmd), @('QuietUninstallString', $cmd))) {
+            New-ItemProperty -Path $appKey -Name $kv[0] -Value $kv[1] -PropertyType String -Force | Out-Null
+        }
+        New-ItemProperty -Path $appKey -Name NoModify -Value 1 -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -Path $appKey -Name NoRepair -Value 1 -PropertyType DWord -Force | Out-Null
         # TBC keeps a per-folder macro cache (MCP.dict) and must be able to write it as a normal user.
         # Grant Users modify on this MCP folder only (not the rest of MacroCommands3).
         $dict = Join-Path $dest "MCP.dict"

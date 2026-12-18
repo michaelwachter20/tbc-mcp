@@ -1,6 +1,6 @@
 ---
 name: working_safely_in_tbc
-tbc_versions: ["2026.10"]
+tbc_versions: ["2026.10", "2026.20.1"]
 category: basics
 description: "READ FIRST. Every operating rule for driving Trimble Business Center through this MCP: the user's preferences, working rules, and what the tools do automatically."
 requires_write: false
@@ -28,6 +28,29 @@ verified: "2026-10-13, compiled from live sessions with the user on TBC 2026.10"
 8. **The job database is for reference only.** Values for an edit or import come from the current source file
    the user names, never from `tbc_project_notes`; with none named, ask which file is current (see below).
 
+## The connection and the user's controls (TBC MCP ribbon tab)
+
+- Each TBC window with the AI connection on is a numbered **session** (Session 1 = port 47821 ... Session 10). One is
+  used by itself; when a call says several are on (`TBC.SESSION_REQUIRED`), ask the user which number (it is on the
+  TBC MCP tab) and call `tbc_session action=use`. Never guess.
+- **AI Permissions** are the user's decision: `TBC.PERMISSION_DENIED` (Read only, or Edit for Python that changes the
+  project) and `TBC.PAUSED` mean nothing ran. Don't work around them (no other tool, no Python for the same change);
+  say what you would do and ask the user to change the level or resume.
+  - Read only: read tools and `execute_python read_only=true` (a query: always rolled back).
+  - Edit: also the dedicated tools and TBC's own commands (command_ui_*, run_command, create_points ...).
+  - Edit + Python: also `execute_python` that changes the project and saved write scripts.
+- **Password**: on `TBC.PASSWORD_REQUIRED` ask the user for the password and call `tbc_session action=unlock` once.
+  Never store or repeat it anywhere.
+- When TBC isn't reachable (`TBC.NOT_RUNNING`), ask the user to turn the AI connection on; don't keep retrying.
+- A failed call says whether it ran (`outcome`): `not_started` = nothing changed; `failed` = TBC reported an error
+  (an API change was rolled back, a panel's Apply may have done part of its work); `unknown` = no answer came back:
+  check the project with the read tools before anything else, never just resend.
+- Look things up with `execute_python read_only=true` (nothing is kept) rather than code that could change the project.
+- An answer over about 48 KB comes back cut (`truncated`, `cut_lists`): read the rest with `tbc_report`, or ask for
+  less (a limit, a filter, one object).
+- `bridge_status` shows the session, what the AI may do and a `version_warning` when the macro in TBC and this MCP
+  server are from different releases (then tell the user to install both from the same release).
+
 ## Before doing something
 
 - Search the knowledge base: `tbc_skills action=search` (skills, scripts, lessons, remembered command panels).
@@ -40,7 +63,8 @@ verified: "2026-10-13, compiled from live sessions with the user on TBC 2026.10"
   user's method and decisions for it), Markdown documents in the job's Job Lessons folder, shared with Civil 3D MCP.
   Read the ones that apply with `tbc_project_notes action=lesson_read` before starting and follow them; when one
   conflicts with what the user says now, ask.
-- Follow the suite's **good practices** (listed in the server instructions; `tbc_practices action=search`).
+- Follow the user's **preferences** and the suite's **good practices** (listed under "For this user" at the end of
+  this skill when you read it; `tbc_preferences action=list`, `tbc_practices action=search`).
 - Job folders are usually **copies** of a project from another drive or server, so imported files and linked data
   still point at the original location. When TBC reports a missing or unresolved file, or a path doesn't exist,
   run `tbc_project_notes action=locate path=<path as TBC shows it>` before telling the user it's missing. If it
@@ -126,7 +150,7 @@ Decide by what it is about, and ask the user before saving any of them:
      `tbc\` folder inside the suite's shared folder, `Documents\Project Knowledge`), never in the
      repository. A learned skill, script, command record, lesson or preference wins over the built-in one of the
      same name.
-   - In both: `preferences.json` (the user's rules, sent to every AI in the server instructions),
+   - In both: `preferences.json` (the user's rules, sent to every AI with this skill),
      `memory\lessons.jsonl` (lessons with a command key appear when that command opens), `skills\**` (verified
      procedures: this file, cad_*, survey_*, linework_*, layer_manager, points, surfaces), `commands\*.json`
      (recorded panel layouts), `scripts\*.py` (saved scripts). TBC error popups go to `memory\tbc_errors.log` in
@@ -149,3 +173,14 @@ Decide by what it is about, and ask the user before saving any of them:
 
 - License profiles are NOT knowledge: they stay in `%LOCALAPPDATA%\TBC-MCP\license` on each machine. Never put
   license details, licensee or company names, user-profile paths or tokens in a fact, practice or lesson.
+
+## TBC 2026.20.1 (added 2026-12-18)
+
+Checked on TBC 2026.20.1 (build 45.0.9803.16393): the bridge, the read tools, create_points (API and Create Point
+panel), command panels, TBC's Delete command, the Export pane, help and the view work as on 2026.10. Differences:
+- The Macros SDK is no longer installed, so `search_sdk_docs` answers from the RUNNING TBC's own assemblies (live
+  reflection: ids only, no summaries). That is the API of the release in front of you; prefer it.
+- Knowledge verified only on 2026.10 carries a version note: it still applies unless something behaves differently;
+  then ADD a `## TBC 2026.20.1` section or a new lesson, as always.
+- New in TBC MCP 0.6.0 (bridge 0.3.0), whichever release: sessions, AI Permissions, the optional password, outcomes
+  and `tbc_report` (see "The connection and the user's controls" above).
