@@ -196,6 +196,9 @@ is in `Documents\Project Knowledge\tbc`), so nothing is lost. Re-run `install_ma
 release notes say the macro changed; `bridge_status` shows a `version_warning` when the macro and the server don't
 match.
 
+**Coming from 0.6.0:** 0.6.1 only updates this README; the macro is the same (bridge 0.3.0), so unzip it over the old
+folder and restart your AI app. No reinstall.
+
 **Coming from 0.5 (the macro changed):** close TBC, unzip 0.6 over the old folder, run `install_macro.ps1` again
 (admin), start TBC and restart your AI app. Your AI app's settings stay as they are: the server's path doesn't
 change. What's different afterwards:

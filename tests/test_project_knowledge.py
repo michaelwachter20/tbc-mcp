@@ -1027,7 +1027,7 @@ def call(i, name, args):
 
 init = rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
 ins = init["instructions"]
-check(init["serverInfo"]["version"] == "0.6.0", "server version 0.6.0")
+check(init["serverInfo"]["version"] == "0.6.1", "server version 0.6.1")
 check(len(ins) <= 3900, "instructions fit under Claude Code's 4,096-character cut (%d)" % len(ins))
 check("REFERENCE ONLY" in ins and "which file is current" in ins,
       "instructions say the job database is for reference only and to ask for the current file")
