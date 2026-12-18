@@ -1,6 +1,6 @@
 ---
 name: linework_tools_usage
-tbc_versions: ["2026.10"]
+tbc_versions: ["2026.10", "2026.20.1"]
 category: linework
 description: "Verified recipes for every licensed Linework tab tool (create, edit, advanced): exact fields, how to enter points and objects, results and gotchas. Capture Outline and Fillet/Chamfer need picks in the Plan View."
 requires_write: true
@@ -83,3 +83,7 @@ Tangent arc, Deflection, PI Arc, Offset. **Close** finishes; a line closed with 
 
 29 of the 31 licensed Linework tools are verified by automated tests. Capture Outline and Fillet/Chamfer need the
 user to pick in the Plan View.
+
+## TBC 2026.20.1 (added 2026-12-18)
+
+Re-run on TBC 2026.20.1 (build 45.0.9803.16393) with the same steps: everything above still applies. tests\linework_tests.py: 28 of 28 automated tests passed (Capture Outline and Fillet/Chamfer still need Plan View picks, as on 2026.10).

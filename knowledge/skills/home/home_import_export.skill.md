@@ -4,7 +4,7 @@ category: home
 description: "Verified recipes for Home > Import and Export through the tbc_import / tbc_export tools: exporters per category, CSV / DXF / LandXML export, CSV point import, the Import Format Editor wizard, project-folder copies, DXF import, and why import records must never be deleted."
 requires_write: true
 parameters: []
-tbc_versions: ["2026.10"]
+tbc_versions: ["2026.10", "2026.20.1"]
 updated: 2026-10-14T09:54:47
 ---
 
@@ -54,3 +54,7 @@ so find the data box by its "Selected: N" value; `TargetFileBox` = full path; pr
 - Two earlier DXF imports failed ("Object reference not set...", then "unexpected error"). TBC's error report showed the
   failure in the Import pane's imported-file list, caused by the test having **deleted the previous import's record**.
   With records left alone it works - so never delete import records.
+
+## TBC 2026.20.1 (added 2026-12-18)
+
+Re-run on TBC 2026.20.1 (build 45.0.9803.16393) with the same steps: everything above still applies. tests\home_tests.py: 7 of 7 passed (export to CSV, DXF, LandXML; import of CSV points and DXF linework).

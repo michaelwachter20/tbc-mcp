@@ -4,7 +4,7 @@ category: home
 description: "Verified recipes for the Home tab Selection group (Select Points, Duplicate Points, Elevation, Observations, Layer, Polygon, Similar, Advanced/Quick Select, Invert, Select All) and how to combine them for complex selections."
 requires_write: false
 parameters: []
-tbc_versions: ["2026.10"]
+tbc_versions: ["2026.10", "2026.20.1"]
 updated: 2026-10-14T10:35:32
 ---
 
@@ -37,3 +37,7 @@ Combine them for complex selections: most panels have **Add to current selection
 - Duplicate Points, Elevation and Advanced search the **whole project** unless "Current selection" is chosen; check
   `get_selection` count before acting on it.
 - Checkbox lists must be ticked (the fill tool does this); just highlighting an item selects nothing.
+
+## TBC 2026.20.1 (added 2026-12-18)
+
+Re-run on TBC 2026.20.1 (build 45.0.9803.16393) with the same steps: everything above still applies. tests\selection_tests.py: 12 of 12 passed.

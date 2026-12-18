@@ -1,6 +1,6 @@
 ---
 name: drafting_tools_usage
-tbc_versions: ["2026.10"]
+tbc_versions: ["2026.10", "2026.20.1"]
 category: drafting
 description: "Verified recipes for the Drafting tab: text, dimensions, labels, label tables, leader lines, blocks (create, insert, import, purge safely), hatch, quick profile, plotbox, plan/sheet sets, dynaview boundary sets, scale bars, 3D PDF. Includes where each result lives and how to clean it up."
 requires_write: true
@@ -75,3 +75,7 @@ object that uses them: ask the user first.
 Label tables, scale bars, plotboxes, plan/sheet sets and block definitions are **not on a layer**: deleting the
 test layer's objects leaves them behind. Find them by type and name (walk the project) and delete with
 `delete_entities`; purge test block definitions with the narrowed Purge Blocks procedure.
+
+## TBC 2026.20.1 (added 2026-12-18)
+
+Re-run on TBC 2026.20.1 (build 45.0.9803.16393) with the same steps: everything above still applies. tests\drafting_tests.py: 23 of 23 automated tests passed (Angular Dimension and Insert Image still need the view, as on 2026.10).

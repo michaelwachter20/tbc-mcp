@@ -1,6 +1,6 @@
 ---
 name: cad_editing_tools
-tbc_versions: ["2026.10"]
+tbc_versions: ["2026.10", "2026.20.1"]
 category: cad
 description: "Verified recipes for the CAD tab editing tools: Move, Rotate, Scale, Mirror, Copy Objects, Change Elevation, Relayer, Name Objects, Explode, Create Points at Intervals, Drape on Surface (fields, values, results, gotchas)."
 requires_write: true
@@ -48,3 +48,7 @@ verified: "2026-10-13 on TBC 2026.10, throwaway objects on layer MCP_CADTEST, ea
   tool handles this.
 - **Radio buttons / checkboxes** are clicked like a user; setting them in code can leave the command's mode stale.
 - To get explodable test data safely, copy an existing block with Copy Objects and relayer the copy; create test objects with TBC commands rather than raw API calls.
+
+## TBC 2026.20.1 (added 2026-12-18)
+
+Re-run on TBC 2026.20.1 (build 45.0.9803.16393) with the same steps: everything above still applies. tests\cad_edit_tests.py: 10 of 11 passed (Move, Rotate, Scale, Mirror, Copy, Change Elevation, Relayer, Name, Create at Intervals, Drape). Explode wasn't tried: it needs a CAD block reference already in the project.

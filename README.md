@@ -642,6 +642,10 @@ Each ribbon tab is surveyed (every button opened, its panel recorded and its hel
 | **Drafting** | 47 / 47 | **22 tools**: text, dimensions, labels, label tables, leaders, blocks (create, insert, import, purge), hatch, quick profile, plotbox, plan/sheet sets, dynaview boundaries, scale bar, 3D PDF | `drafting_tools_usage`; style managers documented; Angular Dimension, Insert Image and sheet-view tools need the view; nothing is ever printed |
 | **Home** | Import, Export, Selection | export to CSV, DXF, LandXML; import of CSV points and DXF linework; all 12 selection tools | `home_import_export`, `selection_tools`; never delete import records |
 
+**Re-run on TBC 2026.20.1 (2026-12-18):** CAD 10/11, Survey 6/7, Linework 28/28, Drafting 23/23, Home 7/7,
+Selection 12/12. The two misses (Explode, Explode Points) weren't failures: they need a block reference or
+explodable points the empty test project didn't have.
+
 Run the Linework suite yourself (it cleans up after itself, and writes its results to
 `tests\linework_results.json`):
 

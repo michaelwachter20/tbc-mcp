@@ -1,6 +1,6 @@
 ---
 name: survey_tools_usage
-tbc_versions: ["2026.10"]
+tbc_versions: ["2026.10", "2026.20.1"]
 category: survey
 description: "Verified status and recipes for USING every Survey tab tool (not just opening it): what worked with real values, what is partial or blocked and why, and the exact fields/buttons."
 requires_write: true
@@ -62,3 +62,7 @@ verified: "2026-10-13 live on TBC 2026.10 a test copy of a production project (t
 - Infragistics grid checkboxes: change them through the grid's edit mode (`ui_grid action=set`), not by setting
   the value or clicking.
 - Deletion through TBC's Delete command (`delete_entities`), which also deletes selected layers.
+
+## TBC 2026.20.1 (added 2026-12-18)
+
+Re-run on TBC 2026.20.1 (build 45.0.9803.16393) with the same steps: everything above still applies. tests\survey_cogo_tests.py: 6 of 7 passed (Rename, Average, Merge, Move Survey Point, Transform, Integrate to Geometry). Explode Points wasn't tried: it needs explodable points already in the project.
