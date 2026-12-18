@@ -796,6 +796,10 @@ check(raises(lambda: P.add_note("Note into a damaged file", "Partly Damaged Job"
       "...and a write after it is refused too, the file unchanged (the damage is remembered)")
 shutil.copy(os.path.join(fixtures, "fixture.db"), partly)  # as if a backup was put back
 sql(partly, "UPDATE meta SET value = 'Partly Damaged Job' WHERE key = 'project_name'")
+# A real restore takes seconds; here it can land in the same clock tick as the spoiling, with the same size, so the
+# file would look unchanged (the damage record is keyed by size and modified time): move its time on explicitly
+_st = os.stat(partly)
+os.utime(partly, ns=(_st.st_atime_ns, _st.st_mtime_ns + 2000000000))
 check(P.add_note("Note after the restore", "Partly Damaged Job", None)["action"] == "added" and P.known_damage(partly) is None,
       "once the file is replaced with a good copy, writes work again")
 pine = os.path.join(work, "jobs", "Pine Lane")
