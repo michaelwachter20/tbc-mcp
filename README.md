@@ -9,7 +9,7 @@ their panels the way you would, and keeps getting smarter with every session.
 
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![IronPython](https://img.shields.io/badge/IronPython-3.4-1E5A99)](https://ironpython.net/)
-[![Trimble Business Center](https://img.shields.io/badge/Trimble%20Business%20Center-2026.10-0063A3)](https://geospatial.trimble.com/)
+[![Trimble Business Center](https://img.shields.io/badge/Trimble%20Business%20Center-2026.10%20%7C%202026.20.1-0063A3)](https://geospatial.trimble.com/)
 [![MCP](https://img.shields.io/badge/Model%20Context%20Protocol-stdio-6E56CF)](https://modelcontextprotocol.io/)
 [![Dependencies](https://img.shields.io/badge/dependencies-zstandard-2EA44F)](#what-you-need)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -63,7 +63,7 @@ their panels the way you would, and keeps getting smarter with every session.
 ## How it works
 
 TBC doesn't ship a general automation API for outside programs, so TBC MCP runs a small **macro inside TBC** that
-opens a private, token-protected socket on your own machine. The MCP server talks to that bridge and speaks the
+opens a private socket on your own machine, protected by a session key. The MCP server talks to that bridge and speaks the
 Model Context Protocol to your AI client.
 
 ```mermaid
@@ -75,7 +75,7 @@ flowchart LR
     B <--> T[("Documents\Project Knowledge\tbc<br/>what it learned on this PC")]
     B <--> S[("Documents\Project Knowledge\projects\*.db<br/>one database per job, shared with<br/>Civil 3D MCP · Project Analyzer")]
     B <--> G[("...\practices.json<br/>good practices of the suite")]
-    B <--> L[("%LOCALAPPDATA%\TBC-MCP<br/>this user's license profile")]
+    B <--> L[("%LOCALAPPDATA%\TBC-MCP<br/>license profile · session files<br/>AI permissions · password")]
     B <--> H[("Installed TBC help<br/>read offline")]
 ```
 
@@ -143,10 +143,11 @@ says when the two don't match.
 
 ### Step 4 - Connect your AI app
 
-**Claude Code** (one command, use your own folder path):
+**Claude Code** (one command, use your own folder path; `--scope user` makes it available in every folder, not only
+the one you run it in):
 
 ```bash
-claude mcp add tbc -- py -3.12 "C:\Tools\tbc-mcp\mcp_server\tbc_mcp_server.py"
+claude mcp add --scope user tbc -- py -3.12 "C:\Tools\tbc-mcp\mcp_server\tbc_mcp_server.py"
 ```
 
 **Claude Desktop:** open Settings > Developer > Edit Config, and add the `tbc` entry from `mcp_config_example.json`
@@ -192,7 +193,19 @@ practices anyway (`for_this_user`), with a reminder to read the skill.
 
 Download the new release and unzip it over the old folder. What the AI learned on your PC isn't in that folder (it
 is in `Documents\Project Knowledge\tbc`), so nothing is lost. Re-run `install_macro.ps1` only when the
-release notes say the macro changed.
+release notes say the macro changed; `bridge_status` shows a `version_warning` when the macro and the server don't
+match.
+
+**Coming from 0.5 (the macro changed):** close TBC, unzip 0.6 over the old folder, run `install_macro.ps1` again
+(admin), start TBC and restart your AI app. Your AI app's settings stay as they are: the server's path doesn't
+change. What's different afterwards:
+
+- The bridge is switched on from the new **TBC MCP** ribbon tab (**Macros > MCP > MCP Bridge** still works).
+- The old `%TEMP%\tbc_mcp_bridge.json` file is gone: the bridge writes a session file with its key in
+  `%LOCALAPPDATA%\TBC-MCP\sessions` instead. A 0.5 server can't read it, so update both together.
+- **AI Permissions** start at **Edit + Python** (everything, as before) until you choose another level; the choice is
+  kept from then on.
+- If you run more than one TBC with the connection on, the AI asks which session to work in.
 
 Coming from 0.3: lessons, skills, scripts, panel notes and preferences the AI saved into the old folder's
 `knowledge\` are not moved automatically. To keep them, copy what you added (for example new skill files, or your
@@ -443,7 +456,8 @@ experienced. It lives in two layers with the same layout:
 | `memory\crash_log.md` | crash investigations on this machine (learned folder only) | - |
 | `memory\tbc_errors.log` | TBC error popups the tools caught (learned folder only) | - |
 
-**Built in today:** 6 preferences, 19 skills, 82 lessons, 117 recorded panel layouts and 2 scripts, all verified on TBC 2026.10. They're general TBC know-how only: nothing from one person's way of working or from a job.
+**Built in today:** 6 preferences, 19 skills, 82 lessons, 117 recorded panel layouts and 2 scripts, all verified on
+TBC 2026.10; 7 of the skills (safe working and the tab skills) are re-checked on 2026.20.1 as well. They're general TBC know-how only: nothing from one person's way of working or from a job.
 
 The skills cover TBC basics and safe working, the CAD, Survey, Linework and Drafting tabs, Home's Import/Export and
 Selection tools, command panel automation, Layer Manager, creating points, surfaces and reusable scripts.
@@ -677,7 +691,7 @@ All settings are optional environment variables.
 | `TBC_MCP_INFO` | `%TEMP%\tbc_mcp_bridge.json` | bridge 0.2.0's info file, read only when no session file exists (an older macro keeps working until it is reinstalled); for tests with a stand-in bridge |
 | `TBC_MCP_PORT` / `TBC_MCP_TOKEN` | from the session file | connect to a bridge manually (port and session key) |
 | `TBC_HELP_DIR` | installed TBC help | location of TBC's HTML help |
-| `TBC_SDK_DOCS` | `C:\Program Files (x86)\Trimble\Macros SDK` | location of the Macros SDK docs |
+| `TBC_SDK_DOCS` | `C:\Program Files (x86)\Trimble\Macros SDK` | location of the Macros SDK docs (not installed with TBC 2026.20; `search_sdk_docs` then looks in the running TBC) |
 
 ---
 
@@ -754,10 +768,10 @@ different releases. Install both from the same release (`install_macro.ps1`, res
 | `tests\` | live usage suites on throwaway objects (`cad_edit_tests.py`, `survey_cogo_tests.py`, `linework_tests.py`, `drafting_tests.py`, `home_tests.py`, `selection_tests.py`), the ribbon-tab surveyor (`tab_survey.py` + `write_tab_skill.py`), smoke tests (`test_watchdog.py`, `test_project_knowledge.py`, `test_knowledge_split.py`, `test_knowledge_audit.py` and `test_server_fixes.py` offline, on the made-up job in `tests\fixtures\`, `test_mcp_stdio.py`, `test_v2_e2e.py`) and shared helpers in `tbc_testkit.py` |
 | `tests\tab_data\` | survey results per ribbon tab (every button, its panel and help), used to write the tab overview skills |
 | `tests\dev\` | one-off development probes (`ui_dev.py`, `explore_command_ui.py`, IronPython checks, `run_ipy.ps1` to run TBC's IronPython outside TBC) |
-| `tools\` | `reflect.ps1` (type signatures from TBC's DLLs) and `sdkdoc.py` (search the SDK docs) |
+| `tools\` | `make_release.ps1` (builds the release zip locally, as GitHub does for a version tag), `reflect.ps1` (type signatures from TBC's DLLs) and `sdkdoc.py` (search the SDK docs) |
 
-The Macros SDK reference is from an older TBC release. `tbc_help` reads the help installed with TBC 2026 and is the
-more reliable guide.
+The Macros SDK reference is from an older TBC release, and TBC 2026.20 no longer installs it. `tbc_help` reads the
+help installed with TBC and is the more reliable guide.
 
 ---
 
