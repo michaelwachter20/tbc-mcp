@@ -266,7 +266,7 @@ MAX_SESSIONS = 10
 INSTANCE_KEY = "TbcMcpBridge.Instance"  # AppDomain slot holding the running BridgeServer (see Execute)
 MAX_REQUEST_CHARS = 1024 * 1024     # one request line at most 1 MiB (as Civil 3D MCP's plugin)
 MAX_NESTING = 100                   # brackets inside brackets in a request (see _too_deep)
-PYTHON_RECURSION_LIMIT = 120        # for the AI's own Python (see h_execute_python)
+PYTHON_RECURSION_LIMIT = 60         # for the AI's own Python (see h_execute_python)
 READ_TIMEOUT_MS = 30000             # a client must send its request line within 30 s
 QUIET_SPELL_S = 15 * 60             # "AI active" is announced again after this long without a request
 
@@ -1578,6 +1578,9 @@ class BridgeServer(object):
                     box["error"] = _err_text(ex)
                     if isinstance(ex, SystemExit):
                         box["error"] += " (sys.exit() doesn't end code inside TBC: let it run to its end, or raise an error)"
+                    if isinstance(ex, RecursionError):
+                        box["error"] += (" (code inside TBC can call itself at most about %d levels deep: use a loop)"
+                                         % PYTHON_RECURSION_LIMIT)
                     box["traceback"] = traceback.format_exc()
                 finally:
                     self.current = outer
@@ -2388,8 +2391,10 @@ class TbcHandlers(object):
         names in QUERY_REFUSES.
         The AI's own code and saved scripts (intent query or code) run with a recursion limit:
         IronPython has none, and .NET ends TBC when a function that never stops calling itself uses up the stack. Every
-        level of an exception on its way out takes some 15-20 KB of TBC's 4 MB, hence the low number. The limit counts for
-        the whole IronPython engine, so it is put back right after; the server's own modules run without it.
+        level of an exception on its way out takes 15-45 KB of TBC's 4 MB (most when the call goes through map()), hence
+        the low number: at 60 the worst mix tried needs under 3 MB, at 120 map() ended TBC; at 50 some standard imports
+        fail. Generators aren't counted by IronPython, so one that calls itself without end still ends TBC. The limit
+        counts for the whole IronPython engine, so it is put back right after; the server's own modules run without it.
         Returns {stdout: last 20000 characters printed, result: jsonable(result, depth 3)[, rolled_back]}.
         The MCP server can disable its execute_python tool (TBC_MCP_ALLOW_PYTHON=0), but run_ipy() and other
         server internals use this method too.

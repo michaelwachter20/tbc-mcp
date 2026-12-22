@@ -3320,7 +3320,8 @@ if ALLOW_PYTHON:
         "up; it runs at every AI permission level). What can't be rolled back is refused in a query: .Save, .SaveAs, "
         "TBC commands, .Commit, work queued for later. Without it the code may change the project, which the user "
         "allows only at 'Edit + Python' on the TBC MCP ribbon tab. "
-        "IronPython 3.4: avoid f-strings; use clr.GetClrType(T) for typeof.",
+        "IronPython 3.4: avoid f-strings; use clr.GetClrType(T) for typeof; recursion at most about 60 levels deep, and "
+        "never an endless recursive generator (it would close TBC): use loops.",
         obj({"code": {"type": "string"}, "transaction": {"type": "boolean", "default": True},
              "read_only": {"type": "boolean", "default": False,
                            "description": "Run as a query: always rolled back, nothing is kept."}}, ["code"]),

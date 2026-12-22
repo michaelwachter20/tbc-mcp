@@ -402,6 +402,8 @@ Still open (left as they are, with the reason):
   could break popup handling that works today.
 - The bridge's `cmdData.Version` (0.1) differs from `BRIDGE_VERSION`: it is TBC's macro metadata, and
   changing it may affect how TBC registers the macro.
+- A generator that calls itself without end still ends TBC: IronPython's recursion limit doesn't count generators, and
+  .NET can't recover from a full stack. Ordinary functions are stopped at `PYTHON_RECURSION_LIMIT`.
 - Not bugs: `layer_serial` creates a layer for a name that doesn't exist (documented: "Layer name (created if
   missing)"), and `jsonable` always expands Python dicts and lists returned by your own `execute_python` code.
 
