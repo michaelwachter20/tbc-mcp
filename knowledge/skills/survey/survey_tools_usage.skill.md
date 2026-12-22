@@ -23,10 +23,10 @@ verified: "2026-10-13 live on TBC 2026.10 a test copy of a production project (t
 
 | Tool (key) | Status | How it works / result |
 |---|---|---|
-| Rename Points (`renamepoints`) | **works** | select points; "Add constant" + `parameterBox`=1000, untick `chkReport`; OK. 4700483 -> 4701483 |
+| Rename Points (`renamepoints`) | **works** | select points; "Add constant" + `parameterBox`=1000, untick `chkReport`; OK. 10500 -> 11500 |
 | Average Points (`createaveragepointcmd`) | **works** | select reference points; Point ID = NEW id as text; Layer; **Add**, then **Compute**. Point at exact average |
 | Merge Points (`mergepoints`) | **works** | select points; Identical/Ignored; the extra point arrives with Included=False - tick it with `ui_grid action=set grid=ugMergeDuplicateCandidates ... column=Included value=true` (grid edit mode); OK. 2 duplicates -> 1. |
-| Explode Points (`explodepointcmd`) | **works** | Find Explodable Points (nothing selected = whole project; 4339 here); select row in `pointList`; Explode. 102 -> 8 points `102_X`; Undo restores. Merged office points are not explodable |
+| Explode Points (`explodepointcmd`) | **works** | Find Explodable Points (nothing selected = whole project); select row in `pointList`; Explode. 10500 with 3 observations -> 3 points `10500_X`; Undo restores. Merged office points are not explodable |
 | Move Survey Point (`movesurveypoint`) | **works** | Point ID = serial (picker), To = target point ID as text; OK. Adds office coordinate; renames `<id>(MOVED)` |
 | Transform Survey Points (`transformsurveypoints`) | **works** | select points; `eastingCheckBox`=true, `deltaEasting`=15; Apply; wait for recompute. +15 ft |
 | Integrate to Geometry (`geometrypointintegratecmd`) | **works** | select a CLOSED linestring; Starting point ID (next free); **Process**. 4 corner points on the default **Points** layer, skipping existing IDs |
@@ -40,16 +40,16 @@ verified: "2026-10-13 live on TBC 2026.10 a test copy of a production project (t
 | Write FXL to CSV (`writefxltocsv`) | **works** | dialog: Target file (type full path), headers; OK. CSV with point/line/polygon definition headers |
 | Convert CSV to FXL (`convertcsvtofxl`) | partial | dialog opens; the file must be picked via the Source file '...' Browse button, which automation did not open |
 | Process Feature Codes (`processfeaturecodes`) | **works** | tick a source in `PointSourceGrid` (Include); **Process Source(s)**; answer "view report?" No |
-| Feature / Occupation / Vector / Optical spreadsheets, Time-Based View | **works (read)** | open as windows; read the UltraGrid (Vector 6850 rows, Optical 225); close the window |
+| Feature / Occupation / Vector / Optical spreadsheets, Time-Based View | **works (read)** | open as windows; read the UltraGrid; close the window |
 | Merge Survey Projects (`mergesurveyprojects`) | not tested | needs a second .vce project to merge in |
 | Internet Download, Send to RTX-PP, Processing Services | not run | online (open a browser or download); run only when the user asks |
 | Loop Closure (`loopclosure`) | not run | acts immediately and opens the report in the browser |
 | Process Baselines, Clear Processing, Session Editor, Mean Angle Residuals | n/a | greyed out (no GNSS baselines / MTA data in this project) |
-| Adjust Traverse (`adjusttraverse`) | **works** | `<Create New Traverse>` -> name -> Create; pick start station + `addButton`: TBC completes the traverse (201->205->201); Preview Results tab; Apply (67 s recompute). Delete the Traverse object to remove it |
+| Adjust Traverse (`adjusttraverse`) | **works** | `<Create New Traverse>` -> name -> Create; pick start station + `addButton`: TBC completes the traverse (10501->10502->10501); Preview Results tab; Apply (67 s recompute). Delete the Traverse object to remove it |
 | Total Station Editor (`totalstationeditor`) | partial | select file in the ListView -> OK -> editor dialog opens; editing its contents not automated |
 | Disable Redundant BS (`disableredundantbacksights`) | **works** | acts immediately on the whole project; needs `confirm=true` (ask the user) |
 | Level Editor / Combine Level | not tested | no level data in this project |
-| Adjust Network (`adjustprojectterranet`) | blocked by data | TBC warns "29 unresolved project computation errors"; forcing it raised a protected-memory error. Fix the computation errors first |
+| Adjust Network (`adjustprojectterranet`) | blocked by data | TBC warns "N unresolved project computation errors"; forcing it raised a protected-memory error. Fix the computation errors first |
 | Site Calibration | not tested | opens with a Yes/No question about GNSS base points |
 | Local Site Settings (`localsitesettings`) | **works** | Elevation 20 -> 25 -> 20 verified by reopening; each OK recomputes (~68 s) |
 | Geoid Sub-Gridding / Datum Gridding | blocked | need .ggf / datum files and drawing a window on a globe |

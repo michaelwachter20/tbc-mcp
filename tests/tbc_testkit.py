@@ -10,8 +10,8 @@ What this is
 
 Needs TBC
     Yes. Every helper except record() and close() talks to the bridge macro, so TBC must be running with a
-    project open and Macros > MCP > MCP Bridge switched on (green). The bridge is found through the info file
-    (TBC_MCP_INFO, default %TEMP%\\tbc_mcp_bridge.json), like the server does.
+    project open and Macros > MCP > MCP Bridge switched on (green). The bridge is found through its session
+    files (sessions.py), like the server does.
 
 How a suite uses it
     A suite defines functions named t_<name>(), each of which calls record(name, ok, detail) one or more
@@ -25,8 +25,8 @@ Pass / fail
     A test passes when every record() call for it had ok=True. Results are collected in the module-level
     `results` list; home, selection, linework and drafting save it with save_results() as
     tests\\<suite>_results.json (next to this file, wherever the suite is run from, so .gitignore always covers
-    it; survey_cogo writes none). TBC error popups are appended to S.ERROR_LOG (knowledge/memory/tbc_errors.log)
-    by the server.
+    it; survey_cogo writes none). TBC error popups are appended to S.ERROR_LOG (memory\\tbc_errors.log in
+    the learned know-how folder) by the server.
 """
 import json, os, sys, time
 here = os.path.dirname(os.path.abspath(__file__))

@@ -20,7 +20,7 @@ How to run
 What it creates and cleans up
     Layer MCP_HOMETEST with three coded points (code MCPX, via the Create Point panel) and one linestring,
     3000 east / 1200 north of the Plan View centre; folders tests\\mcp_export_tmp and tests\\mcp_import_tmp
-    (emptied at setup). The imports add points 4790001/4790002 (code MCPIMP) and DXF linework, which the
+    (emptied at setup). The imports add points 990001/990002 (code MCPIMP) and DXF linework, which the
     tests delete again; the import records (FileProperties) are deliberately left, see remove_import().
     The teardown deletes the layer's contents, the layer, leftover windows and both temp folders.
 
@@ -151,30 +151,30 @@ def remove_import(file_name, extra_serials=()):
     return [x["serial"] for x in named(file_name) if x["type"] == "FileProperties"]  # reported, not deleted
 
 
-# tbc_import action=scan on the import folder after writing a two-point CSV (P,E,N,elev,Code; IDs 4790001 and
-# 4790002 at N0+300): the scan must list the file (with the importer TBC picked for it).
+# tbc_import action=scan on the import folder after writing a two-point CSV (P,E,N,elev,Code; IDs 990001 and
+# 990002 at N0+300): the scan must list the file (with the importer TBC picked for it).
 def t_import_scan():
     """tbc_import action=scan lists a freshly written CSV with the importer TBC picks for it."""
     with open(os.path.join(IN, "MCP_IMPORT_POINTS.csv"), "w") as f:
-        f.write("4790001,%.3f,%.3f,5.000,MCPIMP\n4790002,%.3f,%.3f,5.500,MCPIMP\n" % (E0, N0 + 300, E0 + 10, N0 + 300))
+        f.write("990001,%.3f,%.3f,5.000,MCPIMP\n990002,%.3f,%.3f,5.500,MCPIMP\n" % (E0, N0 + 300, E0 + 10, N0 + 300))
     r = S.t_import({"action": "scan", "folder": IN})
     files = {x["name"]: x["importer"] for x in r["files"]}
     ok = "MCP_IMPORT_POINTS.csv" in files
     record("Import: scan folder", ok, files, r)
 
 
-# tbc_import action=import (confirm=true) of that CSV: point 4790001 must arrive at (E0, N0+300) with code
+# tbc_import action=import (confirm=true) of that CSV: point 990001 must arrive at (E0, N0+300) with code
 # MCPIMP. Refuses to run when the ID already exists (e.g. left over from an earlier run). Needs t_import_scan's
 # file. The imported points are deleted afterwards; the import record stays.
 def t_import_csv():
-    """tbc_import of the CSV puts point 4790001 at its position with its code (then deletes the points)."""
-    if point("4790001"):
-        record("Import CSV", False, "point 4790001 already exists - refusing to import duplicates")
+    """tbc_import of the CSV puts point 990001 at its position with its code (then deletes the points)."""
+    if point("990001"):
+        record("Import CSV", False, "point 990001 already exists - refusing to import duplicates")
         return
     r = S.t_import({"action": "import", "folder": IN, "files": ["MCP_IMPORT_POINTS.csv"], "confirm": True})
-    a, b = point("4790001"), point("4790002")
+    a, b = point("990001"), point("990002")
     ok = bool(a and b) and abs(a["easting"] - E0) < 0.01 and abs(a["northing"] - (N0 + 300)) < 0.01 and a["feature_code"] == "MCPIMP"
-    record("Import CSV (P,E,N,elev,Code)", ok, "importer %s; 4790001 -> %s" % (r.get("importers"), a), r)
+    record("Import CSV (P,E,N,elev,Code)", ok, "importer %s; 990001 -> %s" % (r.get("importers"), a), r)
     recs = remove_import("MCP_IMPORT_POINTS.csv", [p["serial"] for p in (a, b) if p])
     print("      removed the imported points; import record(s) %s left in the project on purpose" % recs)
 

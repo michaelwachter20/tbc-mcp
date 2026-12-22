@@ -28,8 +28,9 @@ writes; lessons surface by topic.
 
 Two AI chats (two servers) may write the same files at once, so every read-modify-write and every append holds a lock
 file <target>.lock (file_lock: created exclusively, holding the pid; a dead holder's or a minute-old lock is taken
-over); a file is replaced with retries (an antivirus or the indexer may hold it a moment); preferences.json,
-lessons.jsonl (and practices.json, practices.py) keep their last 3 versions before a rewrite, as Civil 3D MCP does:
+over, once it is sure to be the one that was judged stale); a file is replaced with retries (an antivirus or the
+indexer may hold it a moment); preferences.json, lessons.jsonl (and practices.json, practices.py) keep their last 3
+versions before a rewrite, as Civil 3D MCP does:
 <folder>\\<stem>.backups\\<stem> YYYY-MM-DD HHMMSS<ext> (until 0.6.0 they were <name>.bak1..3 next to the file; those
 are left where they are); a skill is copied to skills\\_archive\\<name>.<stamp>.<reason>.skill.md before it is
 replaced or a release section is added; temp files a crashed write left behind are swept after an hour; a
@@ -43,8 +44,9 @@ When a newer TBC behaves differently, knowledge is ADDED for that release and ne
   - scripts: script_version increments on every save; the previous file is archived in scripts/_archive/
 
 Runs in the CPython MCP server only, never inside TBC: nothing here talks to the bridge. Callers: tbc_mcp_server.py
-(tools tbc_memory, tbc_skills, tbc_script, tbc_preferences, the command_ui_* panel recorder, prefs_text for the
-INSTRUCTIONS); projects.py takes the shared folder and KnowledgeError from here, and practices.py also the locks,
+(tools tbc_memory, tbc_skills, tbc_script, tbc_preferences, the command_ui_* panel recorder, knowledge_briefing with
+the skill working_safely_in_tbc, knowledge_counts for the INSTRUCTIONS); projects.py takes the shared folder and
+KnowledgeError from here, and practices.py also the locks,
 backups, atomic replace and job_data_problems. Saved scripts are IronPython run inside TBC by the server's
 execute_python; this module only stores them.
 """
@@ -237,22 +239,54 @@ def _pid_alive(pid):
         kernel32.CloseHandle(handle)
 
 
+def _lock_identity(lock):
+    """(content, file id) of a lock file, which tells one lock from the next one of the same name; None when it is
+    gone or can't be read."""
+    try:
+        with open(lock, "rb") as f:
+            text = f.read(32)
+        return text, os.stat(lock).st_ino
+    except OSError:
+        return None
+
+
 def _stale(lock):
-    """True when a lock file's holder is gone (its pid isn't running) or it is older than LOCK_STALE seconds. A lock
-    just created, its pid not written yet, isn't stale."""
+    """The identity (_lock_identity) of a lock file whose holder is gone (its pid isn't running) or that is older than
+    LOCK_STALE seconds, else None. A lock just created, its pid not written yet, isn't stale."""
+    seen = _lock_identity(lock)
     try:
         age = time.time() - os.path.getmtime(lock)
-        with open(lock, "rb") as f:
-            text = f.read(32).decode("ascii", "replace").strip()
     except OSError:
-        return False  # gone or being deleted meanwhile: just try again
+        return None
+    if seen is None:
+        return None  # gone or being deleted meanwhile: just try again
     if age > LOCK_STALE:
-        return True
+        return seen
     try:
-        pid = int(text.split()[0])
+        pid = int(seen[0].decode("ascii", "replace").split()[0])
     except (ValueError, IndexError):
-        return age > 2  # empty or garbled: stale once its writer has had time to fill it
-    return not _pid_alive(pid)
+        return seen if age > 2 else None  # empty or garbled: stale once its writer has had time to fill it
+    return None if _pid_alive(pid) else seen
+
+
+def _take_over(lock, seen):
+    """Remove the stale lock `seen`, and only that one: another server may have taken it over and made its own since
+    it was judged stale. The file is renamed aside first (only one server can do that), checked again, and put back
+    when it turns out to be a fresh one. True when the stale lock is gone."""
+    if _lock_identity(lock) != seen:
+        return False
+    aside = os.path.join(os.path.dirname(lock), ".%s.%d.%d.tmp" % (os.path.basename(lock), os.getpid(), int(time.time() * 1000)))
+    try:
+        os.rename(lock, aside)
+    except OSError:
+        return False
+    if _lock_identity(aside) != seen:
+        try:
+            os.rename(aside, lock)
+        except OSError:
+            _remove_lock(aside)
+        return False
+    return _remove_lock(aside)
 
 
 def _remove_lock(lock):
@@ -273,7 +307,8 @@ def _remove_lock(lock):
 def file_lock(target):
     """Hold <target>.lock while reading, changing and writing `target`, so two servers (two AI chats) never lose
     each other's change. The lock file is created exclusively (os.O_EXCL) and holds this process's id; one whose
-    process is gone, or older than LOCK_STALE, is taken over. Waits up to LOCK_WAIT seconds for a live one, then
+    process is gone, or older than LOCK_STALE, is taken over (_take_over), and only this holder's own lock is removed at
+    the end. Waits up to LOCK_WAIT seconds for a live one, then
     raises KnowledgeError. Re-entrant within one thread."""
     held = getattr(_held, "locks", None)
     if held is None:
@@ -293,19 +328,22 @@ def file_lock(target):
             if time.time() > deadline:
                 raise KnowledgeError("%s is being changed by another TBC MCP (another AI chat) and stayed locked; try "
                                      "again in a moment. If no other chat is working, delete %s." % (target, lock))
-            if _stale(lock) and _remove_lock(lock):
+            stale = _stale(lock)
+            if stale and _take_over(lock, stale):
                 continue  # taken over: create it again at once
             time.sleep(0.02)
     try:
         os.write(fd, str(os.getpid()).encode("ascii"))
     finally:
         os.close(fd)
+    mine = _lock_identity(lock)
     held.add(lock)
     try:
         yield
     finally:
         held.discard(lock)
-        _remove_lock(lock)
+        if mine is None or _lock_identity(lock) in (mine, None):  # not one that took over from us after LOCK_STALE
+            _remove_lock(lock)
 
 
 def replace(tmp, path):
@@ -412,16 +450,21 @@ def _tokens(s):
     return [t for t in re.split(r"[^a-z0-9]+", (s or "").lower()) if len(t) > 1]
 
 
-def _score(query, *texts):
-    """Search relevance of the texts for a query: how often each query token occurs, plus 10 per token when every
-    token occurs. 0 means no match."""
-    q = _tokens(query)
-    if not q:
-        return 0
-    hay = " ".join(t or "" for t in texts).lower()
-    score = sum(hay.count(t) for t in q)
-    if all(t in hay for t in q):
-        score += 10 * len(q)
+# Words that say nothing about what is searched for (they occur in every long text)
+_STOP_WORDS = frozenset("an and are as at be by can do does for from how in into is it my of on or that the this to "
+                        "what when where which with".split())
+
+
+def _score(query, head, body=""):
+    """Search relevance for a query: 10 for each time a query word occurs in `head` (the name, description or topic;
+    counted up to twice) and 1 for each time in `body` (up to 5), plus 10 per word when every word occurs, so a long
+    text doesn't win on common words. Stop words don't count unless there is nothing else. 0 means no match."""
+    words = list(dict.fromkeys(_tokens(query)))
+    words = [w for w in words if w not in _STOP_WORDS] or words
+    head, body = (head or "").lower(), (body or "").lower()
+    score = sum(10 * min(head.count(w), 2) + min(body.count(w), 5) for w in words)
+    if words and all(w in head or w in body for w in words):
+        score += 10 * len(words)
     return score
 
 
@@ -432,21 +475,52 @@ def _score(query, *texts):
 # promoted into it, so nothing written here may name a job, its folders or files, a project drive or the user's
 # profile. Job facts belong in the project database (projects.py, outside the repo).
 ALLOWED_PATH_PREFIXES = ("c:\\program files", "c:\\program files (x86)", "c:\\programdata", "c:\\windows")
-# Folder names too generic to identify a job, even when a job's linked folder ends in one
+# Folder names too generic to identify a job, even when a job's linked folder ends in one (compared in lower case
+# without spaces, '-' and '_': _generic_name)
 GENERIC_FOLDER_NAMES = {"survey", "surveys", "project", "projects", "jobs", "job", "drawings", "drawing", "documents",
                         "docs", "data", "field", "fielddata", "office", "design", "files", "export", "exports",
                         "import", "imports", "current", "archive", "working", "work", "civil", "civil3d", "trimble",
                         "plans", "sheets", "images", "photos", "control", "base", "final", "draft", "incoming",
-                        "outgoing", "submittals", "correspondence", "email", "reports", "models", "points"}
+                        "outgoing", "submittals", "correspondence", "email", "reports", "models", "points",
+                        "surveydata", "projectdata", "projectfiles", "alignment", "alignments", "surfaces", "cad",
+                        "tbc", "tbcprojects"}
 _DRIVE_PATH = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:\\")
+# "N:\t%.3f" or 'Z:\n' in code: a label and an escape sequence, not a drive
+_LABEL_ESCAPE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]:)\\[ntr](?=[\s%{\"'`])")
+# An XPath handed to an XML search: SelectNodes("//Point/Name") names no server
+_XPATH = re.compile(r"\b((?:SelectNodes|SelectSingleNode|findall|iterfind|findtext|find|xpath)\s*\(\s*[\"'])//")
 _UNC_PATH = re.compile(r"(?:^|[\s\"'(=\[,`])\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]")
 _JOB_FILE = re.compile(r"[^\s\\/:*?\"'<>|`]*[A-Za-z0-9_\-)]\.(?:vce|job|jxl)\b", re.I)
+_JOB_ATTRIBUTE = re.compile(r"[a-z_]\w*(?:\.\w+)*\.Job")  # a .NET property in code: settings.Job
+
+
+def _generic_name(name):
+    """True for a folder or job name that doesn't identify a job: GENERIC_FOLDER_NAMES in any spelling ("Survey Data",
+    "field-data") or just a year."""
+    n = re.sub(r"[\s_\-]+", "", name.lower())
+    return n in GENERIC_FOLDER_NAMES or bool(re.fullmatch(r"(?:19|20)\d\d", n))
+
+
+def _folder_name(folder):
+    """The name that identifies a job in its folder's path: the last folder, or when that one is generic ("...\\1234 Elm
+    St\\Survey Data") the nearest one above it that isn't. A single ordinary word above ("...\\Engineering\\Survey")
+    is more likely a department than a job, so it needs a space or a digit. '' when nothing identifies it."""
+    parts = [p.strip() for p in re.split(r"[\\/]+", folder) if p.strip()]
+    if parts and not _generic_name(parts[-1]):
+        return "" if parts[-1].endswith(":") else parts[-1]
+    for i in range(len(parts) - 2, 0, -1):
+        if parts[i - 1].lower() == "users":
+            break  # the user's own profile folder
+        if not _generic_name(parts[i]):
+            return parts[i] if re.search(r"[\s\d]", parts[i]) else ""
+    return ""
 
 
 def _job_names(root=None):
     """Names that identify a job in the shared projects folder (project databases and old JSON notes files): each
-    job's name, its slug, and the last folder name of its analysed folder and of each linked folder (4+ characters,
-    generic folder names left out). Empty when the folder is missing or unreadable - never raises, never writes.
+    job's name, its slug, and the identifying folder name (_folder_name) of its analysed folder and of each linked
+    folder (4+ characters, generic names left out). Empty when the folder is missing or unreadable - never raises,
+    never writes.
     root: a shared folder to read instead of the configured one (for the repo audit)."""
     try:
         import projects  # imported here: projects.py imports this module
@@ -454,9 +528,9 @@ def _job_names(root=None):
         for job in projects.job_index(root):
             name = str(job.get("name") or "").strip()
             folders = [f for f in job.get("roots") or [] if isinstance(f, str)]
-            for n in [name, projects.slug(name), job.get("slug") or ""] + [os.path.basename(f.rstrip("\\/")) for f in folders]:
+            for n in [name, projects.slug(name), job.get("slug") or ""] + [_folder_name(f) for f in folders]:
                 n = n.strip()
-                if len(n) >= 4 and n.lower() not in GENERIC_FOLDER_NAMES:
+                if len(n) >= 4 and not _generic_name(n):
                     names.add(n)
         return names
     except Exception:
@@ -469,7 +543,7 @@ def job_data_problems(text, job_names=None):
     if not text:
         return []
     problems = []
-    flat = text.replace("/", "\\")
+    flat = _XPATH.sub(r"\1", _LABEL_ESCAPE.sub(r"\1 ", text)).replace("/", "\\")
     low = re.sub(r"\\{2,}", r"\\", flat).lower()  # escaped backslashes in code/JSON count as one
     for m in _DRIVE_PATH.finditer(low):
         rest = low[m.start():]
@@ -493,6 +567,8 @@ def job_data_problems(text, job_names=None):
         token = m.group(0).strip("()[]{}<>,;")
         # the TBC SDK's namespace (Trimble.Vce, Trimble.Vce.Core ...) isn't a project file
         if token.lower().endswith("trimble.vce") or re.match(r"\.[A-Za-z]", text[m.end():m.end() + 2]):
+            continue
+        if _JOB_ATTRIBUTE.fullmatch(token):
             continue
         problems.append("a TBC project or job file name (%s)" % token)
         break
@@ -544,10 +620,10 @@ def _skill_info(path):
     requires_write, verified, tbc_versions (default: the baseline release), layer (built-in or learned) and path,
     plus version_note when the running TBC isn't a release the skill was verified on."""
     meta, body = parse_frontmatter(_read(path))
-    name = meta.get("name") or os.path.basename(path)[:-len(".skill.md")]
+    name = str(meta.get("name") or os.path.basename(path)[:-len(".skill.md")])
     versions = meta.get("tbc_versions") or [BASELINE_RELEASE]
-    info = {"name": name, "category": meta.get("category") or os.path.basename(os.path.dirname(path)),
-            "description": meta.get("description", ""), "requires_write": bool(meta.get("requires_write", False)),
+    info = {"name": name, "category": str(meta.get("category") or os.path.basename(os.path.dirname(path))),
+            "description": str(meta.get("description", "")), "requires_write": bool(meta.get("requires_write", False)),
             "verified": meta.get("verified"), "tbc_versions": versions, "layer": _layer_name(path), "path": path}
     note = version_note(versions)
     if note:
@@ -555,9 +631,10 @@ def _skill_info(path):
     return info, body
 
 
-def _skills():
+def _skills(unreadable=None):
     """[(path, info, body)] of every skill: the learned ones, then the built-in ones whose name (or file name) no
-    learned skill has (the learned version wins)."""
+    learned skill has (the learned version wins). A file that can't be read is left out (so it doesn't hide the
+    built-in one) and, when a list is given as `unreadable`, added to it as (path, reason)."""
     out, names, files = [], set(), set()
     for root in _layers("skills"):
         found = []
@@ -566,7 +643,12 @@ def _skills():
             found.extend(os.path.join(dp, fn) for fn in fns if fn.endswith(".skill.md"))
         layer = []
         for p in sorted(found):
-            info, body = _skill_info(p)
+            try:
+                info, body = _skill_info(p)
+            except (OSError, ValueError, TypeError) as ex:  # not UTF-8, held by another program, odd frontmatter
+                if unreadable is not None:
+                    unreadable.append((p, str(ex)))
+                continue
             if info["name"] in names or os.path.basename(p) in files:
                 continue
             layer.append((p, info, body))
@@ -578,13 +660,19 @@ def _skills():
 
 
 def list_skills(category=None):
-    """Summaries of every skill, or of one category, without file paths: what tbc_skills action=list returns."""
-    out = []
-    for _, info, _ in sorted(_skills(), key=lambda s: (s[1]["category"], s[1]["name"])):
+    """Summaries of every skill, or of one category, without file paths: what tbc_skills action=list returns. A file
+    that can't be read is listed last, with its error."""
+    out, unreadable = [], []
+    for _, info, _ in sorted(_skills(unreadable), key=lambda s: (s[1]["category"], s[1]["name"])):
         if category and info["category"] != category:
             continue
         info.pop("path")
         out.append(info)
+    for p, reason in unreadable:
+        folder = os.path.basename(os.path.dirname(p))
+        if not category or folder == category:
+            out.append({"name": os.path.basename(p)[:-len(".skill.md")], "category": folder, "layer": _layer_name(p),
+                        "error": "%s can't be read (%s)" % (p, reason)})
     return out
 
 
@@ -614,8 +702,8 @@ def save_skill(name, category, description, body, requires_write=False, paramete
     """Create or replace <learned>\\skills\\<category>\\<name>.skill.md, stamped with the running release
     (frontmatter tbc_versions plus a banner stating the add-never-delete rule). Replacing a built-in skill writes a
     learned one of the same name, which wins from then on; the built-in file is never touched. Refused: an existing
-    skill (either layer) without overwrite=True, a skill verified on another release (use append_version_section
-    instead), and text that names a job (check_general). Returns {saved, tbc_version}."""
+    skill (either layer) without overwrite=True, a skill that holds knowledge for another release, also next to this
+    one's (use append_version_section instead), and text that names a job (check_general). Returns {saved, tbc_version}."""
     _check_name(name)
     _check_name(category, "category")
     if not body or not body.strip():
@@ -632,18 +720,18 @@ def _save_skill(name, category, description, body, requires_write, parameters, o
     existing = _skill_path(name)
     path = existing if existing and is_learned(existing) else os.path.join(SKILLS, category, name + ".skill.md")
     rel = current_release()
+    if (existing or os.path.exists(path)) and not overwrite:  # path alone: a file there that can't be read
+        raise KnowledgeError("Skill %r already exists; pass overwrite=true to replace it." % name)
     if existing:
-        if not overwrite:
-            raise KnowledgeError("Skill %r already exists; pass overwrite=true to replace it." % name)
         old = parse_frontmatter(_read(existing))[0].get("tbc_versions") or [BASELINE_RELEASE]
-        if rel not in old:
+        if any(v != rel for v in old):
             raise KnowledgeError("Skill %r holds knowledge for TBC %s; this is TBC %s. Do not overwrite it: use "
                                  "action=append_version_section to ADD what is different on %s." % (name, ", ".join(old), rel, rel))
     fm = ["---", "name: " + name, "category: " + category, "description: " + json.dumps(description or ""),
           "requires_write: " + ("true" if requires_write else "false"),
           "parameters: " + json.dumps(parameters or []), "tbc_versions: " + json.dumps([rel]),
           "updated: " + _now(), "---", "", "> " + VERSION_RULE % (rel, rel), ""]
-    archived = archive_skill(path, "replaced") if existing and is_learned(existing) else None
+    archived = archive_skill(path, "replaced")
     _write(path, "\n".join(fm) + body.strip() + "\n")
     r = {"saved": path, "tbc_version": rel}
     if archived:
@@ -737,8 +825,8 @@ def _script_file(name):
 
 def list_scripts():
     """Summary of every saved script (name, description, mode, script_version, tbc_versions, parameter names,
-    layer, version_note); a learned script hides the built-in one of the same name. A script whose header can't be
-    read is listed with its error instead of being hidden."""
+    layer, version_note); a learned script hides the built-in one of the same name. A script whose file or header
+    can't be read is listed with its error instead of being hidden, and doesn't hide the built-in one."""
     out, seen = [], set()
     for d in _layers("scripts"):
         if not os.path.isdir(d):
@@ -746,11 +834,10 @@ def list_scripts():
         for fn in sorted(os.listdir(d)):
             if not fn.endswith(".py") or fn in seen:
                 continue
-            seen.add(fn)
             path = os.path.join(d, fn)
             try:
                 meta, _ = parse_script(_read(path))
-                rec = {"name": meta.get("name", fn[:-3]), "description": meta.get("description", ""),
+                rec = {"name": str(meta.get("name", fn[:-3])), "description": meta.get("description", ""),
                        "mode": meta.get("mode", "read"), "script_version": meta.get("script_version", 1),
                        "tbc_versions": meta.get("tbc_versions") or [BASELINE_RELEASE],
                        "parameters": [p.get("name") for p in meta.get("parameters", [])], "layer": _layer_name(path)}
@@ -758,18 +845,28 @@ def list_scripts():
                 if note:
                     rec["version_note"] = note
                 out.append(rec)
-            except KnowledgeError as ex:
+                seen.add(fn)
+            except (OSError, ValueError, TypeError, AttributeError, KnowledgeError) as ex:
                 out.append({"name": fn[:-3], "error": str(ex), "layer": _layer_name(path)})
     return sorted(out, key=lambda s: s["name"])
 
 
 def read_script(name):
-    """Full text (header and code) of a saved script (the learned one when both layers have it); KnowledgeError
-    when there's no such script."""
+    """Full text (header and code) of a saved script (the learned one when both layers have it, unless it can't be
+    read); KnowledgeError when there's no such script."""
     p = _script_file(name)
     if not p:
         raise KnowledgeError("No script named %r" % name)
-    return _read(p)
+    builtin = _builtin("scripts", name + ".py")
+    try:
+        text = _read(p)
+        if builtin and is_learned(p) and os.path.exists(builtin):
+            parse_script(text)
+        return text
+    except (OSError, ValueError, KnowledgeError) as ex:
+        if builtin and is_learned(p) and os.path.exists(builtin):
+            return _read(builtin)
+        raise KnowledgeError("Script %r can't be read (%s): %s" % (name, ex, p))
 
 
 def build_script(name, description, mode, parameters, code):
@@ -798,7 +895,8 @@ def _with_meta(text, **changes):
 
 def save_script(name, text, overwrite=False):
     """Save a script. Versioning: script_version starts at 1 and goes up by one on every overwrite; the previous
-    file is kept as scripts/_archive/<name>.v<N>.py (never deleted). tbc_versions lists the TBC releases the
+    file is kept as scripts/_archive/<name>.v<N>.py (never deleted; "_02" is added when that name is taken).
+    tbc_versions lists the TBC releases the
     script was saved/tested on: saving on a new release adds that release, the old ones stay listed. Always saved
     in the learned layer; a new version of a built-in script archives the built-in text there and wins from then
     on (the built-in file is never touched)."""
@@ -807,6 +905,17 @@ def save_script(name, text, overwrite=False):
     check_general("script", text)
     with file_lock(p):
         return _save_script(name, p, text, meta, overwrite)
+
+
+def _archive_script(name, n, text, suffix=""):
+    """Write a script's text to _archive/<name>.v<n><suffix>.py in the learned folder and return "_archive/<file>". A
+    file already there is never replaced: a script retired and saved again starts over at version 1, so its versions
+    repeat, and the copy then gets "_02", "_03" ... Call under the script's file lock."""
+    fn, i = "%s.v%d%s.py" % (name, n, suffix), 2
+    while os.path.exists(os.path.join(ARCHIVE, fn)):
+        fn, i = "%s.v%d%s_%02d.py" % (name, n, suffix, i), i + 1
+    _write(os.path.join(ARCHIVE, fn), text)
+    return "_archive/" + fn
 
 
 def _save_script(name, p, text, meta, overwrite):
@@ -820,11 +929,11 @@ def _save_script(name, p, text, meta, overwrite):
         old_text = _read(existing)
         old = parse_script(old_text)[0]
         n = int(old.get("script_version", 1))
-        _write(os.path.join(ARCHIVE, "%s.v%d.py" % (name, n)), old_text)
+        archived = _archive_script(name, n, old_text)
         versions = list(old.get("tbc_versions") or [BASELINE_RELEASE])
         if current_release() not in versions:
             versions.append(current_release())
-        text = _with_meta(text, script_version=n + 1, tbc_versions=versions, previous_version_archived="_archive/%s.v%d.py" % (name, n))
+        text = _with_meta(text, script_version=n + 1, tbc_versions=versions, previous_version_archived=archived)
     else:
         text = _with_meta(text, script_version=meta.get("script_version", 1),
                           tbc_versions=meta.get("tbc_versions") or [current_release()])
@@ -851,9 +960,9 @@ def _delete_script(name, p):
         raise KnowledgeError("No script named %r" % name)
     text = _read(p)
     n = int(parse_script(text)[0].get("script_version", 1))
-    _write(os.path.join(ARCHIVE, "%s.v%d.retired.py" % (name, n)), text)
+    archived = _archive_script(name, n, text, ".retired")
     os.remove(p)
-    r = {"retired": name, "archived_as": "_archive/%s.v%d.retired.py" % (name, n)}
+    r = {"retired": name, "archived_as": archived}
     if _script_file(name):
         r["note"] = "The built-in script of the same name is used again."
     return r
@@ -1031,7 +1140,8 @@ def delete_lesson(lid):
     """Delete a lesson that turned out to be WRONG on its own release. A lesson recorded on another TBC release is
     never deleted (it is still true there): add a new lesson for the current release instead. A learned lesson is
     removed from the learned file; a built-in one is hidden by a learned {"id", "retired"} entry (the repository's
-    file is never changed)."""
+    file is never changed). A note with the same text on its command's record goes too (tbc_memory action=add
+    command=... stores both)."""
     lid = int(lid)
     with file_lock(MEMORY):
         return _delete_lesson(lid)
@@ -1040,19 +1150,36 @@ def delete_lesson(lid):
 def _delete_lesson(lid):
     """delete_lesson() under the lessons lock. Only a lesson of the running TBC release can go. A learned one is
     dropped from the learned file; a built-in one is hidden by a {"id", "retired"} line there (the repository is
-    never written). The rewrite keeps the old file as a .bak."""
+    never written). The rewrite keeps the old file in lessons.backups."""
     gone = next((l for l in _lessons() if l.get("id") == lid), None)
     if not gone:
         raise KnowledgeError("No lesson with id %s" % lid)
     if gone.get("tbc_version", BASELINE_RELEASE) != current_release():
         raise KnowledgeError("Lesson %s was recorded on TBC %s (this is %s). Keep it; add a lesson for %s with what "
                              "is different." % (lid, gone.get("tbc_version", BASELINE_RELEASE), current_release(), current_release()))
+    _drop_command_note(gone)
     keep = [l for l in _read_jsonl(MEMORY) if l.get("id") != lid]
     if any(l.get("id") == lid for l in _read_jsonl(_builtin("memory", "lessons.jsonl"))):
         keep.append({"id": lid, "retired": _now()})
-    keep_backup(MEMORY)  # the rewrite also drops lines that couldn't be read: the .bak keeps them
+    keep_backup(MEMORY)  # the rewrite also drops lines that couldn't be read: the backup keeps them
     _write(MEMORY, "".join(json.dumps(l, ensure_ascii=False) + "\n" for l in keep))
     return {"deleted": lid}
+
+
+def _drop_command_note(lesson):
+    """Remove the notes that repeat a deleted lesson (same text, same release) from the learned record of the command
+    the lesson is about. Nothing happens without such a record, or when it can't be read."""
+    path = _cmd_path(lesson.get("topic") or "general")
+    if not os.path.exists(path):
+        return
+    text, release = lesson.get("text", "").strip(), lesson.get("tbc_version", BASELINE_RELEASE)
+    with file_lock(path):
+        rec = _read_command(path)
+        notes = (rec or {}).get("notes") or []
+        keep = [n for n in notes if n.get("text", "").strip() != text or n.get("tbc_version", BASELINE_RELEASE) != release]
+        if len(keep) < len(notes):
+            rec["notes"] = keep
+            _write(path, json.dumps(rec, indent=1, ensure_ascii=False))
 
 
 # ---------------------------------------------------------------------------
@@ -1073,16 +1200,42 @@ def _cmd_file(key):
     return next((p for p in (os.path.join(d, _cmd_name(key)) for d in _layers("commands")) if os.path.exists(p)), None)
 
 
+def _read_command(path):
+    """A command record (a JSON object), or None when the file is missing or can't be read."""
+    try:
+        rec = json.loads(_read(path))
+    except (OSError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
 def get_command(key):
-    """The remembered panel layout and notes of a command (the learned record when both layers have one), or None
-    when there are none or the file can't be read."""
-    p = _cmd_file(key)
-    if p:
-        try:
-            return json.loads(_read(p))
-        except ValueError:
-            return None
+    """The remembered panel layout and notes of a command (the learned record when both layers have one, unless it
+    can't be read), or None when there are none."""
+    for d in _layers("commands"):
+        rec = _read_command(os.path.join(d, _cmd_name(key)))
+        if rec is not None:
+            return rec
     return None
+
+
+def _command_problem(key):
+    """What to say when a command's learned record exists but can't be read (it is never written over), else None."""
+    path = _cmd_path(key)
+    if os.path.exists(path) and _read_command(path) is None:
+        return _damaged_text("the remembered panel and notes of this command", path)
+    return None
+
+
+def _damaged_text(what, path):
+    """The message for a learned file that exists but can't be read: which file, and where its earlier versions are."""
+    d = backup_dir(path)
+    try:
+        earlier = "Its earlier versions are in %s: put the newest good one back" % d if os.listdir(d) else None
+    except OSError:
+        earlier = None
+    return ("%s can't be read (it is damaged), so %s are left out and nothing is saved over it. %s, or fix the file. Tell "
+            "the user." % (path, what, earlier or "There are no earlier versions of it: rename it to start a new one"))
 
 
 # Dropdowns whose entries come from the user's project (layer, surface, style, block names, folders ...): their
@@ -1102,7 +1255,8 @@ def _project_list(f):
 
 def record_command(state):
     """Store the field/button layout of a command panel (keeps existing notes). Options of project-data dropdowns
-    (layers, surfaces, styles ...) are not stored, so no project or user data reaches the knowledge base."""
+    (layers, surfaces, styles ...) are not stored, so no project or user data reaches the knowledge base. Nothing is
+    stored (None) while the command's learned record can't be read: its notes could still be recovered."""
     c = state.get("command")
     if not c:
         return None
@@ -1114,6 +1268,8 @@ def _record_command(state, c):
     """record_command() under the command file's lock: store the panel layout (field ids, labels, kinds, a sample of
     options, buttons) in the learned commands/<key>.json. Options of project-data dropdowns are never recorded (they
     are job data). A layout from another TBC release is kept and this release's is added under "versions"."""
+    if _command_problem(c["key"]):
+        return None
     old = get_command(c["key"]) or {}
     fields = []
     for f in state.get("fields", []):
@@ -1142,9 +1298,13 @@ def _record_command(state, c):
 
 def add_command_note(key, text):
     """Attach a note to a command's record (created if needed), stamped with the running release; it is shown the
-    next time that command is opened. Text that names a job is refused (check_general)."""
+    next time that command is opened. Text that names a job is refused (check_general), and so is a note for a record
+    that exists but can't be read."""
     check_general("command note", key, text)
     with file_lock(_cmd_path(key)):
+        problem = _command_problem(key)
+        if problem:
+            raise KnowledgeError("Note not saved: " + problem)
         rec = get_command(key) or {"key": key, "fields": [], "buttons": [], "notes": []}
         rec.setdefault("notes", []).append({"ts": _now(), "text": text.strip(), "tbc_version": current_release()})
         _write(_cmd_path(key), json.dumps(rec, indent=1, ensure_ascii=False))
@@ -1153,29 +1313,56 @@ def add_command_note(key, text):
 
 def remembered_for_command(key):
     """What to show the AI when a command's panel opens: the command's notes and the lessons whose topic is the
-    command key, each prefixed [TBC <release>] when it comes from another release. None when there is nothing."""
+    command key, each prefixed [TBC <release>] when it comes from another release; first, a warning when the
+    command's learned record can't be read. None when there is nothing."""
     rec = get_command(key) or {}
     tag = lambda v: "" if (v or BASELINE_RELEASE) == current_release() else "[TBC %s] " % (v or BASELINE_RELEASE)
     lessons = [tag(l.get("tbc_version")) + l["text"] for l in list_lessons(key.lower())]
     notes = [tag(n.get("tbc_version")) + n["text"] for n in rec.get("notes", [])]
+    problem = _command_problem(key)
+    if problem:
+        notes.insert(0, "WARNING: " + problem)
     return {"notes": notes + lessons} if (notes or lessons) else None
 
 
 # ---------------------------------------------------------------------------
-# user preferences (standing rules; injected into the server instructions for every AI)
+# user preferences (standing rules; every AI gets them with the skill working_safely_in_tbc: knowledge_briefing)
 # ---------------------------------------------------------------------------
 PREFS = os.path.join(USER_ROOT, "preferences.json")  # the learned preferences (written here)
 
 
 def _read_prefs(path):
-    """A preferences.json (a JSON list of {id, topic, text, added, updated?}); [] when it is missing or unreadable."""
+    """A preferences.json (a JSON list of {id, topic, text, added, updated?}); [] when it is missing or unreadable.
+    For reading only: a change goes through _own_prefs, which refuses a file it can't read."""
     if not path or not os.path.exists(path):
         return []
     try:
         data = json.loads(_read(path))
-    except ValueError:
+    except (OSError, ValueError):
         return []
     return [p for p in data if isinstance(p, dict)] if isinstance(data, list) else []
+
+
+def prefs_problem():
+    """What to say when the learned preferences.json exists but can't be read or isn't a list (list_prefs then has
+    only the built-in ones, and nothing is saved), else None."""
+    if not os.path.exists(PREFS):
+        return None
+    try:
+        if isinstance(json.loads(_read(PREFS)), list):
+            return None
+    except (OSError, ValueError):
+        pass
+    return _damaged_text("the user's own preferences", PREFS)
+
+
+def _own_prefs():
+    """The learned preferences, to change and save. KnowledgeError when the file exists but can't be read: saving
+    would replace every preference in it. Call under file_lock(PREFS)."""
+    problem = prefs_problem()
+    if problem:
+        raise KnowledgeError("Not saved: " + problem)
+    return _read_prefs(PREFS)
 
 
 def list_prefs():
@@ -1191,10 +1378,10 @@ def add_pref(text, topic=None):
         raise KnowledgeError("text is required")
     check_general("preference", text, topic)
     with file_lock(PREFS):
+        learned = _own_prefs()
         duplicate = next((p for p in list_prefs() if p.get("text", "").strip().lower() == text.strip().lower()), None)
         if duplicate:
             return dict(duplicate, action="unchanged", note="That preference already exists.")
-        learned = _read_prefs(PREFS)
         rec = {"id": _next_user_id(learned), "topic": (topic or "general").strip().lower(), "text": text.strip(), "added": _now()}
         learned.append(rec)
         _save_prefs(learned)
@@ -1202,7 +1389,7 @@ def add_pref(text, topic=None):
 
 
 def _save_prefs(learned):
-    """Rewrite the learned preferences.json (its last versions kept as .bak1..3). Call under file_lock(PREFS)."""
+    """Rewrite the learned preferences.json (its last versions kept in preferences.backups). Call under file_lock(PREFS)."""
     keep_backup(PREFS)
     _write(PREFS, json.dumps(learned, indent=1, ensure_ascii=False))
 
@@ -1219,10 +1406,10 @@ def update_pref(pid, text):
 def _update_pref(pid, text):
     """update_pref() under the preferences lock: change the text in the learned file; a built-in preference gets a
     learned copy with the same id, which then wins over the built-in one."""
+    learned = _own_prefs()
     current = next((p for p in list_prefs() if p.get("id") == pid), None)
     if not current:
         raise KnowledgeError("No preference with id %s" % pid)
-    learned = _read_prefs(PREFS)
     entry = next((p for p in learned if p.get("id") == pid), None)
     if entry is None:
         entry = dict(current)
@@ -1238,9 +1425,10 @@ def remove_pref(pid):
     {"id", "retired"} entry. KnowledgeError for an unknown id."""
     pid = int(pid)
     with file_lock(PREFS):
+        learned = _own_prefs()
         if not any(p.get("id") == pid for p in list_prefs()):
             raise KnowledgeError("No preference with id %s" % pid)
-        keep = [p for p in _read_prefs(PREFS) if p.get("id") != pid]
+        keep = [p for p in learned if p.get("id") != pid]
         if any(p.get("id") == pid for p in _read_prefs(_builtin("preferences.json"))):
             keep.append({"id": pid, "retired": _now()})
         _save_prefs(keep)
@@ -1248,8 +1436,7 @@ def remove_pref(pid):
 
 
 def prefs_text():
-    """The preferences as the block the server appends to its MCP instructions, so every AI in every chat follows
-    them; '' when there are none."""
+    """The preferences as one block of text; '' when there are none."""
     ps = list_prefs()
     if not ps:
         return ""
@@ -1298,6 +1485,12 @@ def knowledge_briefing():
     left out when empty; every read is guarded, so a broken file never fails the skill read. These used to be
     appended to the server instructions, which Claude Code cuts at 4,096 characters."""
     blocks = []
+    try:
+        problem = prefs_problem()
+        if problem:
+            blocks.append("WARNING: " + problem)
+    except Exception:
+        pass
     try:
         ps = list_prefs()
         if ps:
@@ -1356,7 +1549,7 @@ def search(query, kinds=None, limit=15):
     hits = []
     if "skill" in kinds:
         for p, info, body in _skills():
-            s = _score(query, info["name"], info["name"], info["description"], info["category"], body)
+            s = _score(query, "%s %s %s" % (info["name"], info["description"], info["category"]), body)
             if s:
                 h = {"type": "skill", "name": info["name"], "category": info["category"],
                      "description": info["description"], "tbc_versions": info["tbc_versions"]}
@@ -1365,12 +1558,12 @@ def search(query, kinds=None, limit=15):
                 hits.append((s, h))
     if "script" in kinds:
         for sc in list_scripts():
-            s = _score(query, sc["name"], sc["name"], sc.get("description", ""))
+            s = _score(query, "%s %s" % (sc["name"], sc.get("description", "")))
             if s:
                 hits.append((s, dict(sc, type="script")))
     if "lesson" in kinds:
         for l in _lessons():
-            s = _score(query, l.get("topic"), l.get("text"), " ".join(l.get("tags", [])))
+            s = _score(query, " ".join([l.get("topic") or ""] + l.get("tags", [])), l.get("text"))
             if s:
                 hits.append((s, {"type": "lesson", "id": l["id"], "topic": l["topic"], "text": l["text"],
                                  "tbc_version": l.get("tbc_version", BASELINE_RELEASE)}))
@@ -1379,19 +1572,14 @@ def search(query, kinds=None, limit=15):
         records = []
         for d in _layers("commands"):
             for fn in (sorted(os.listdir(d)) if os.path.isdir(d) else []):
-                if fn.endswith(".json") and fn not in seen:  # the learned record of a command wins
+                rec = _read_command(os.path.join(d, fn)) if fn.endswith(".json") and fn not in seen else None
+                if rec and rec.get("key"):  # the learned record of a command wins
                     seen.add(fn)
-                    records.append(os.path.join(d, fn))
-        for path in records:
-            try:
-                rec = json.loads(_read(path))
-            except Exception:
-                continue
-            if not isinstance(rec, dict) or not rec.get("key"):
-                continue
+                    records.append(rec)
+        for rec in records:
             labels = " ".join((f.get("label") or "") for f in rec.get("fields", []))
             notes = " ".join(n["text"] for n in rec.get("notes", []))
-            s = _score(query, rec.get("key"), rec.get("caption"), labels, notes)
+            s = _score(query, "%s %s" % (rec.get("key"), rec.get("caption") or ""), labels + " " + notes)
             if s:
                 hits.append((s, {"type": "command", "key": rec["key"], "caption": rec.get("caption"),
                                  "tbc_version": rec.get("tbc_version", BASELINE_RELEASE),

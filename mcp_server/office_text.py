@@ -22,6 +22,7 @@ prefers that.
 import posixpath
 import re
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 
 EXTENSIONS = (".docx", ".xlsx", ".pptx")
@@ -32,10 +33,11 @@ _A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
 
 
 class OfficeTextError(Exception):
-    """The file can't be read as an Office document (not a zip, broken XML, missing main part, unreadable)."""
+    """The file can't be read as an Office document (not a zip, damaged, broken XML, missing main part, unreadable)."""
     pass
 
 
@@ -51,19 +53,40 @@ def _xml(z, name):
 
 
 def _paragraphs(root, ns):
-    """Text of each paragraph (<w:p> or <a:p>) under root, in order."""
+    """Text of each paragraph (<w:p> or <a:p>) under root (root itself included), in order. A paragraph inside
+    another one (a text box) comes once, after the one that holds it; mc:Fallback, the copy of a drawing for older
+    programs, is skipped."""
     out = []
-    for p in root.iter(ns + "p"):
-        parts = []
-        for el in p.iter():
-            if el.tag == ns + "t" and el.text:
-                parts.append(el.text)
-            elif el.tag in (ns + "tab",):
-                parts.append("\t")
-            elif el.tag in (ns + "br", ns + "cr"):
-                parts.append("\n")
-        out.append("".join(parts))
-    return out
+
+    def walk(el, parts):
+        if el.tag == _FALLBACK:
+            return
+        if el.tag == ns + "p":
+            parts = []
+            out.append(parts)
+        elif el.tag == ns + "t" and el.text:
+            parts.append(el.text)
+        elif el.tag == ns + "tab":
+            parts.append("\t")
+        elif el.tag in (ns + "br", ns + "cr"):
+            parts.append("\n")
+        for child in el:
+            walk(child, parts)
+
+    walk(root, [])
+    return ["".join(parts) for parts in out]
+
+
+def _children(el):
+    """The children of a Word element, with those of a content control (<w:sdt>, e.g. a form field or a table of
+    contents) in its place."""
+    for child in el:
+        if child.tag == _W + "sdt":
+            content = child.find(_W + "sdtContent")
+            if content is not None:
+                yield from _children(content)
+        else:
+            yield child
 
 
 def _docx(z):
@@ -76,13 +99,14 @@ def _docx(z):
         raise OfficeTextError("no word/document.xml")
     body = root.find(_W + "body")
     lines = []
-    for block in (body if body is not None else []):
+    for block in (_children(body) if body is not None else []):
         if block.tag == _W + "p":
             lines.extend(_paragraphs(block, _W))
         elif block.tag == _W + "tbl":
-            for row in block.iter(_W + "tr"):
-                cells = [" ".join(t for t in _paragraphs(c, _W) if t) for c in row.findall(_W + "tc")]
-                lines.append("| " + " | ".join(cells) + " |")
+            for row in _children(block):  # a table inside a cell is part of that cell's text
+                if row.tag == _W + "tr":
+                    cells = [" ".join(t for t in _paragraphs(c, _W) if t) for c in _children(row) if c.tag == _W + "tc"]
+                    lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
 
 
@@ -173,5 +197,5 @@ def read(path):
     try:
         with zipfile.ZipFile(path) as z:
             return reader(z)
-    except (zipfile.BadZipFile, ET.ParseError, OSError, RuntimeError) as ex:
+    except (zipfile.BadZipFile, zlib.error, EOFError, ET.ParseError, OSError, RuntimeError) as ex:
         raise OfficeTextError(str(ex) or type(ex).__name__)

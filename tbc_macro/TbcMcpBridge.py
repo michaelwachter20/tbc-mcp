@@ -1,6 +1,6 @@
 # Written for and verified on Trimble Business Center 2026.10 (build 44.0.9666.28609). For a newer release, ADD handling for it and keep the 2026.10 behaviour (see README > TBC versions).
 """
-TBC MCP Bridge macro (bridge 0.3.0).
+TBC MCP Bridge macro (bridge 0.3.1).
 
 Runs inside Trimble Business Center (IronPython 3.4) and exposes the open
 project over a localhost TCP socket so an external MCP server
@@ -54,10 +54,14 @@ Sessions, key, password, permissions
   that may change the project). Read only allows read and query; Edit adds edit;
   Edit + Python allows everything. Pause refuses everything but ping and
   unlock_session. Checked when the request arrives and again when its turn on
-  the UI thread comes. The user's own clicks are never limited.
+  the UI thread comes, together with the password and whether the connection is
+  still on. The user's own clicks are never limited.
 - Password (%LOCALAPPDATA%\\TBC-MCP\\connection-password.dat, DPAPI CurrentUser):
   with one set, requests need the grant unlock_session hands out; 5 wrong tries
   lock unlocking for a minute; any change, Clear or turning off revokes grants.
+- Both belong to the Windows user, not to one TBC window: a change made in one
+  window applies in the others at their next request, and shows on their ribbon
+  within 2 s (Permissions.refresh, Password.refresh).
 
 Wire protocol (one JSON object per line, UTF-8 without BOM, over 127.0.0.1)
 ---------------------------------------------------------------------------
@@ -66,14 +70,15 @@ Wire protocol (one JSON object per line, UTF-8 without BOM, over 127.0.0.1)
   response: {"id": ..., "ok": true, "result": ...}
             {"id": ..., "ok": false, "code": "TBC.<CODE>", "error": "...", "traceback"?: "..."}
 - ONE request per connection: the line (at most 1 MiB, within 30 s, strict
-  UTF-8) is answered and the connection closed.
+  UTF-8, brackets nested at most 100 deep) is answered and the connection closed.
 - Without the key: ping answers {pong, authorized: false, session_number, port,
   password_required, note}; anything else TBC.AUTH_REQUIRED.
 - Codes: TBC.AUTH_REQUIRED, TBC.PASSWORD_REQUIRED, TBC.PASSWORD_WRONG,
   TBC.PASSWORD_LOCKED, TBC.PAUSED, TBC.PERMISSION_DENIED, TBC.METHOD_NOT_FOUND,
-  TBC.INVALID_REQUEST, TBC.INVALID_INPUT, TBC.ERROR (an exception inside TBC,
-  with the IronPython traceback).
-- A reply that can't be written because the caller has gone is remembered:
+  TBC.INVALID_REQUEST (it couldn't be read: nothing ran), TBC.INVALID_INPUT,
+  TBC.UNAVAILABLE (the connection was turned off before its turn came: nothing
+  ran), TBC.ERROR (an exception inside TBC, with the IronPython traceback).
+- A request that finished after its caller had gone is remembered:
   ping's finished_after_caller_left (the last 5).
 
 Threading
@@ -141,7 +146,9 @@ depth 3) and by printing (last 20000 characters of stdout are returned).
 - transaction=True (default) with a project open: inside transact(), one
   "MCP: python" undo step that rolls back if the code raises.
 - rollback=True: a query, inside a transaction that is never committed, so
-  nothing it changed in the project is kept and no undo step is added.
+  nothing it changed in the project is kept and no undo step is added. What a
+  transaction can't take back (saving, TBC commands, work queued for later) is
+  refused: see QUERY_REFUSES. That catches mistakes; it is not a sandbox.
 The server's run_ipy() uses this to send the helper modules in mcp_server/ipy/.
 
 Ribbon light
@@ -152,7 +159,8 @@ when it exits and restores it at startup, after macros are set up, so a stale
 "ON" could come back (for example after a crash). Three things keep it honest:
   - _schedule_startup_reset() re-applies OFF once the UI is idle at startup,
   - _install_close_reset() sets OFF (and removes the tab) when the main window
-    starts closing, before TBC saves its ribbon layout,
+    starts closing, before TBC saves its ribbon layout (the status monitor puts
+    them back when TBC stays open after all),
   - _start_status_monitor() checks every 2 s whether the bridge is really
     listening and redraws the button and the tab when anything changed.
 
@@ -169,11 +177,12 @@ clr.AddReference("WindowsBase")       # WPF Dispatcher (System.Windows.Threading
 clr.AddReference("System.Drawing")    # Bitmap for the status light, ColorTranslator for "#RRGGBB" colors
 from System import Func, Action, Object, Array, Guid, AppDomain, Environment, DateTime, UInt32, Byte, BitConverter, Convert, Char
 from System.Collections.Generic import List
-from System.Threading import Thread, ThreadStart
+from System.Threading import Thread, ThreadStart, Monitor
 from System.Net import IPAddress
-from System.Net.Sockets import TcpListener
+from System.Net.Sockets import TcpListener, SelectMode
 from System.IO import StreamReader, StreamWriter, Path, File, FileInfo, Directory
 from System.Text import UTF8Encoding
+from System.Text.RegularExpressions import Regex, RegexOptions
 from System.Windows.Threading import Dispatcher, DispatcherPriority
 from System.Drawing import Bitmap, ColorTranslator
 
@@ -251,11 +260,13 @@ if IN_TBC:
 else:
     TbcPoint = Model3D = _ls = TrimbleOffice = None
 
-BRIDGE_VERSION = "0.3.0"            # reported by ping and written to the session file
+BRIDGE_VERSION = "0.3.1"            # reported by ping and written to the session file
 DEFAULT_PORT = 47821                # session 1; BridgeServer.start() tries this and the next 9 (sessions 1-10)
 MAX_SESSIONS = 10
 INSTANCE_KEY = "TbcMcpBridge.Instance"  # AppDomain slot holding the running BridgeServer (see Execute)
 MAX_REQUEST_CHARS = 1024 * 1024     # one request line at most 1 MiB (as Civil 3D MCP's plugin)
+MAX_NESTING = 100                   # brackets inside brackets in a request (see _too_deep)
+PYTHON_RECURSION_LIMIT = 120        # for the AI's own Python (see h_execute_python)
 READ_TIMEOUT_MS = 30000             # a client must send its request line within 30 s
 QUIET_SPELL_S = 15 * 60             # "AI active" is announced again after this long without a request
 
@@ -304,6 +315,72 @@ def _write_atomic(path, text):
                 File.Delete(tmp)
         except:
             pass
+
+
+class SharedFile(object):
+    """A settings file that every TBC window of the Windows user shares. news() reads it again when another window
+    changed it; otherwise it costs one look at the file's write time, so it can be asked before every request."""
+    def __init__(self, path):
+        self.path = path
+        self.stamp = None   # write time of `text` (ticks); None = read the file again at the next look
+        self.text = None    # as last read or written; None = no file
+        self.known = False  # was it read or written yet, and did the last read work
+
+    def news(self):
+        """None when nothing changed since the last look, else (text, None), text None when there is no file, or
+        (None, error) when it can't be read (the next look tries again)."""
+        try:
+            stamp = File.GetLastWriteTimeUtc(self.path).Ticks  # a fixed value when there is no file
+        except:
+            stamp = None
+        if stamp is not None and stamp == self.stamp:
+            return None
+        try:
+            text = self._read()
+        except Exception as ex:
+            self.stamp, self.known = None, False
+            return None, ex
+        # Two writes close together can get the same write time, so a file written just now is read once more later
+        self.stamp = stamp if stamp is not None and DateTime.UtcNow.Ticks - stamp > 20000000 else None  # 2 s
+        if self.known and text == self.text:
+            return None
+        self.text, self.known = text, True
+        return text, None
+
+    def _read(self):
+        """The file's text, or None when there is none. While another window replaces the file it can be locked or missing
+        for a moment, so that is tried again for up to 0.1 s. Raises when it stays locked."""
+        problem = None
+        for i in range(5):
+            if i:
+                Thread.CurrentThread.Join(20)
+            problem = None
+            try:
+                if File.Exists(self.path):
+                    return File.ReadAllText(self.path)
+                if self.text is None:
+                    return None
+            except Exception as ex:
+                problem = ex
+        if problem is not None:
+            raise problem
+        return None
+
+    def write(self, text):
+        """Write the file atomically; None deletes it. Tried for up to 0.1 s, as another window may be reading it; raises
+        when it still fails."""
+        for i in range(5):
+            try:
+                if text is not None:
+                    _write_atomic(self.path, text)
+                elif File.Exists(self.path):
+                    File.Delete(self.path)
+                break
+            except Exception:
+                if i == 4:
+                    raise
+                Thread.CurrentThread.Join(20)
+        self.text, self.stamp, self.known = text, None, True
 
 
 def _random_hex(nbytes):
@@ -365,31 +442,56 @@ LEVEL_ALLOWS = {"read_only": "reading only; nothing in the project may change",
 class Permissions(object):
     """The level the user chose for the AI and whether it is paused. Saved per Windows user in
     %LOCALAPPDATA%\\TBC-MCP\\ai-permissions.json ({"level": "edit", "paused": false}). No file: Edit + Python (as
-    before the setting existed). A damaged file falls back to Read only until the level is set on the ribbon."""
+    before the setting existed). A damaged file falls back to Read only until the level is set on the ribbon. Every TBC
+    window uses the same file: refresh() takes over what another window saved."""
     def __init__(self):
         self.level, self.paused, self.source = "full", False, "default (no settings file)"
+        self.file = SharedFile(PERMISSIONS_FILE)
+        self.refresh(True)
+
+    def refresh(self, first=False):
+        """Take over what another TBC window saved. Never raises. A file that disappeared leaves the setting as it was:
+        only the ribbon raises the level."""
+        Monitor.Enter(self.file)  # asked on the UI thread and on the socket threads
         try:
-            if File.Exists(PERMISSIONS_FILE):
-                d = json.loads(File.ReadAllText(PERMISSIONS_FILE))
-                if not isinstance(d, dict) or d.get("level") not in LEVELS:
-                    raise Exception("unknown level")
-                self.level, self.paused, self.source = d["level"], bool(d.get("paused")), "saved setting"
-        except Exception as ex:
-            self.level, self.paused = "read_only", False
-            self.source = "ai-permissions.json couldn't be read (%s); Read only until the level is set on the ribbon" % ex
+            news = self.file.news()
+            if news is None:
+                return
+            text, problem = news
+            before = (self.level, self.paused)
+            if problem is not None:
+                self.level = "read_only"
+                self.source = "ai-permissions.json couldn't be opened (%s); Read only until it can" % problem
+            elif text is not None:
+                try:
+                    d = json.loads(text)
+                    if not isinstance(d, dict) or d.get("level") not in LEVELS:
+                        raise Exception("unknown level")
+                    self.level, self.paused, self.source = d["level"], bool(d.get("paused")), "saved setting"
+                except Exception as ex:
+                    self.level = "read_only"
+                    self.source = ("ai-permissions.json couldn't be read (%s); Read only until the level is set on the "
+                                   "ribbon" % ex)
+            if not first and before != (self.level, self.paused):
+                _log("AI permissions changed outside this window: %s%s"
+                     % (LEVEL_NAMES[self.level], ", paused" if self.paused else ""))
+        finally:
+            Monitor.Exit(self.file)
 
     def save(self):
         try:
-            _write_atomic(PERMISSIONS_FILE, json.dumps({"level": self.level, "paused": self.paused}))
+            self.file.write(json.dumps({"level": self.level, "paused": self.paused}))
         except Exception as ex:
             _log("could not save AI permissions: " + _err_text(ex))
 
     def set_level(self, level):
+        self.refresh()  # keep the pause another window may have set
         self.level, self.source = level, "set on the ribbon"
         self.save()
         _log("AI permission level -> " + LEVEL_NAMES[level])
 
     def set_paused(self, paused):
+        self.refresh()  # keep the level another window may have set
         self.paused, self.source = bool(paused), "set on the ribbon"
         self.save()
         _log("AI " + ("paused" if paused else "resumed"))
@@ -433,17 +535,41 @@ class Password(object):
     entropy) in %LOCALAPPDATA%\\TBC-MCP\\connection-password.dat. With one set, an AI must unlock the session once
     (bridge method unlock_session, tbc_session action=unlock) and then sends the grant it got with every request.
     Five wrong tries block unlocking for a minute. Setting, changing or clearing it, or turning the connection off,
-    revokes every grant. A file that can't be decrypted fails closed: no unlock can match until a new one is set."""
+    revokes every grant. A file that can't be decrypted fails closed: no unlock can match until a new one is set.
+    Every TBC window uses the same file: refresh() takes over a password another window set or cleared."""
     def __init__(self):
         self.value, self.unreadable = None, False
         self.grants = set()
         self.failures, self.locked_until = 0, None
+        self.file = SharedFile(PASSWORD_FILE)
+        self.refresh(True)
+
+    def refresh(self, first=False):
+        """Take over a password another TBC window set or cleared, which revokes every grant. Never raises."""
+        Monitor.Enter(self.file)  # asked on the UI thread and on the socket threads
         try:
-            if File.Exists(PASSWORD_FILE):
-                self.value = self._unprotect(File.ReadAllText(PASSWORD_FILE).strip())
-        except Exception as ex:
-            self.value, self.unreadable = _random_hex(32), True
-            _log("connection-password.dat couldn't be read (%s): no unlock can match until a new password is set" % ex)
+            news = self.file.news()
+            if news is None:
+                return
+            text, problem = news
+            value = None
+            if problem is None and text is not None:
+                try:
+                    value = self._unprotect(text.strip())
+                except Exception as ex:
+                    problem = ex
+            self.revoke_all()
+            if problem is None:
+                self.value, self.unreadable = value, False
+                if not first:
+                    _log("connection password %s in another TBC window" % ("set" if value is not None else "cleared"))
+            else:
+                if not self.unreadable:
+                    _log("connection-password.dat couldn't be read (%s): no unlock can match until it can, or a new "
+                         "password is set" % problem)
+                self.value, self.unreadable = _random_hex(32), True
+        finally:
+            Monitor.Exit(self.file)
 
     @staticmethod
     def _dpapi():
@@ -473,20 +599,25 @@ class Password(object):
             return self.clear()
         if len(text) < 4 or len(text) > 128:
             return "The password must be 4 to 128 characters. Nothing changed."
-        _write_atomic(PASSWORD_FILE, self._protect(text))
-        self.value, self.unreadable = text, False
-        self.revoke_all()
+        Monitor.Enter(self.file)
+        try:
+            self.file.write(self._protect(text))
+            self.value, self.unreadable = text, False
+            self.revoke_all()
+        finally:
+            Monitor.Exit(self.file)
         _log("connection password set")
         return "Password set. An AI now needs it (you give it to the AI) before it can work in this TBC."
 
     def clear(self):
+        """Remove the password in every TBC window. Raises (and the password stays) when its file can't be deleted."""
+        Monitor.Enter(self.file)
         try:
-            if File.Exists(PASSWORD_FILE):
-                File.Delete(PASSWORD_FILE)
-        except Exception as ex:
-            _log("could not delete the password file: " + _err_text(ex))
-        self.value, self.unreadable = None, False
-        self.revoke_all()
+            self.file.write(None)
+            self.value, self.unreadable = None, False
+            self.revoke_all()
+        finally:
+            Monitor.Exit(self.file)
         _log("connection password cleared")
         return "Password cleared. AI assistants connect as before."
 
@@ -534,7 +665,7 @@ class CodedError(Exception):
 
 def _state():
     """The process-wide Permissions and Password (created once, kept in AppDomain slots so every click and request
-    sees the same ones however TBC loads this module)."""
+    sees the same ones however TBC loads this module), with what other TBC windows changed taken over."""
     perms = AppDomain.CurrentDomain.GetData("TbcMcpBridge.Permissions")
     if perms is None:
         perms = Permissions()
@@ -543,12 +674,19 @@ def _state():
     if pw is None:
         pw = Password()
         AppDomain.CurrentDomain.SetData("TbcMcpBridge.Password", pw)
+    perms.refresh()
+    pw.refresh()
     return perms, pw
 
 
 # What a request does, for the permission check (the MCP server says it for execute_python as params.intent)
 WRITE_METHODS = ("create_points", "create_linestring", "create_layer", "set_properties", "save_project",
                  "run_command", "delete_entities")
+# Names a query (Python that is always rolled back) may not use: rolling back a transaction doesn't undo a save, a TBC
+# command, work queued to run after it, or a change committed on its own. It stops code that does this by mistake or
+# out of habit; it is not a sandbox (code that wants to can still get around it).
+QUERY_REFUSES = ("Save", "SaveAs", "ExecuteCommand", "BeginInvoke", "InvokeAsync", "Commit")
+_QUERY_REFUSES = Regex(r"\.\s*(" + "|".join(QUERY_REFUSES) + r")\b")
 
 
 def _intent(method, params):
@@ -556,7 +694,9 @@ def _intent(method, params):
         if params.get("rollback"):
             return "query"
         it = params.get("intent")
-        return it if it in ("read", "query", "edit", "code") else "code"
+        if params.get("transaction", True):
+            return "code"  # its changes are kept as an undo step, whatever the caller calls it
+        return it if it in ("read", "edit") else "code"
     return "edit" if method in WRITE_METHODS else "read"
 
 
@@ -623,6 +763,7 @@ def _toggle_connection(want=None):
     - An instance that died on its own: cleaned up, and a new one started.
     - Off: start one (session file with a fresh key), light ON, hook window-close and the 2 s status monitor.
     """
+    AppDomain.CurrentDomain.SetData("TbcMcpBridge.Closing", None)  # a click: TBC is not closing (any more)
     existing = AppDomain.CurrentDomain.GetData(INSTANCE_KEY)
     alive = _bridge_actually_running()
     if existing is not None and (want is None or want is False):
@@ -691,12 +832,17 @@ def _status_icon(size, running):
 
 def _install_close_reset():
     """When TBC's main window starts closing (before TBC saves its ribbon layout): light OFF and the TBC MCP tab
-    removed, so the saved layout holds neither a stale ON nor tools without their handlers. Hooked once per process."""
+    removed, so the saved layout holds neither a stale ON nor tools without their handlers. Hooked once per process.
+    TBC can stay open after this (Cancel at "Save changes?"): the "TbcMcpBridge.Closing" slot, set here, makes the status
+    monitor wait until that is certain and then put the light and the tab back."""
     if AppDomain.CurrentDomain.GetData("TbcMcpBridge.CloseHook") is not None:
         return
     try:
         def on_closing(sender, e):
             """FormClosing handler: show OFF and take the TBC MCP tab away before TBC saves its ribbon layout."""
+            if e.Cancel:
+                return  # already called off: TBC stays open
+            AppDomain.CurrentDomain.SetData("TbcMcpBridge.Closing", 0)
             _update_ribbon(False)
             _remove_tab()
             _log("main window closing -> light OFF, tab removed")
@@ -717,6 +863,19 @@ def _bridge_actually_running():
         return False
 
 
+def _close_called_off():
+    """Asked by the status monitor (every 2 s) after the main window started closing: True once TBC has stayed open. That
+    is when its main window could be used (no question or progress window in front of it) five times in a row, so nothing
+    is put back while TBC still asks or saves. Clears the "TbcMcpBridge.Closing" slot then."""
+    try:
+        usable = bool(TrimbleOffice.TheOffice.MainForm.CanFocus)  # visible, and not disabled by a modal window
+    except:
+        usable = False
+    times = AppDomain.CurrentDomain.GetData("TbcMcpBridge.Closing") + 1 if usable else 0
+    AppDomain.CurrentDomain.SetData("TbcMcpBridge.Closing", times if times < 5 else None)
+    return times >= 5
+
+
 def _start_status_monitor():
     """Every 2 s (on the UI thread) make the button light and the TBC MCP tab match the real state.
 
@@ -731,6 +890,11 @@ def _start_status_monitor():
         state = {"shown": None}
         def tick(sender, e):
             """Timer tick: recolor the button and refresh the tab if the real state differs from what it shows."""
+            if AppDomain.CurrentDomain.GetData("TbcMcpBridge.Closing") is not None:
+                if not _close_called_off():
+                    return
+                _log("TBC stayed open -> light and tab put back")
+                state["shown"] = None
             alive = _bridge_actually_running()
             srv = AppDomain.CurrentDomain.GetData(INSTANCE_KEY)
             if not alive and srv is not None:
@@ -741,6 +905,8 @@ def _start_status_monitor():
                     pass
                 AppDomain.CurrentDomain.SetData(INSTANCE_KEY, None)
                 _log("bridge no longer listening -> light OFF")
+            if alive and srv.password_written != _state()[1].required():
+                _refresh_session_file()  # the password was set or cleared in another TBC window
             sig = (alive, _tab_signature())
             if sig != state["shown"]:
                 if _update_ribbon(alive, getattr(srv, "port", None)):
@@ -1133,6 +1299,7 @@ class BridgeServer(object):
         self.listener = None
         self.running = False
         self.session_file = None
+        self.password_written = None  # passwordRequired as the session file says it
         self.current = None
         self.last_activity = None
         self.active_label = None
@@ -1199,6 +1366,7 @@ class BridgeServer(object):
                 "passwordRequired": pw.required()}
         self.session_file = Path.Combine(SESSIONS_DIR, "%d.json" % _pid())
         _write_atomic(self.session_file, json.dumps(info, indent=1))
+        self.password_written = info["passwordRequired"]
 
     def _on_process_exit(self, sender, args):
         """AppDomain.ProcessExit handler: stop the server (and so delete the session file) when TBC exits normally."""
@@ -1246,8 +1414,9 @@ class BridgeServer(object):
     def _serve_client(self, client):
         """Connection-thread body: ONE request line (at most 1 MiB, within 30 s, strict UTF-8), one reply, close.
 
-        A reply that can't be written because the caller has gone is remembered (finished_after_caller_left), so the
-        MCP server can tell after "outcome unknown" whether a change went in.
+        A request that finished after its caller had gone is remembered (finished_after_caller_left), so the MCP server
+        can tell after "outcome unknown" whether a change went in. The connection is asked first: the first write to a
+        connection the caller closed still succeeds.
         """
         try:
             stream = client.GetStream()
@@ -1259,6 +1428,9 @@ class BridgeServer(object):
             if line is None or not self.running or not line.strip():
                 return
             reply, meta = self._handle_line(line)
+            if meta and self._caller_gone(client):
+                self._caller_left(meta)
+                return
             try:
                 writer.WriteLine(reply)
             except Exception:
@@ -1297,6 +1469,13 @@ class BridgeServer(object):
             if sb.Length > MAX_REQUEST_CHARS:
                 raise Exception("Request larger than 1 MiB.")
 
+    def _caller_gone(self, client):
+        """True when the caller closed its end (readable, but nothing to read) or the connection broke."""
+        try:
+            return client.Client.Poll(0, SelectMode.SelectRead) and client.Client.Available == 0
+        except:
+            return True
+
     def _caller_left(self, meta):
         self.finished_after_caller_left = (self.finished_after_caller_left + [meta])[-5:]
         _log("%s (%s) finished after the caller stopped waiting: %s" % (meta["method"], meta["id"], meta["ended"]))
@@ -1309,17 +1488,33 @@ class BridgeServer(object):
         self.last_activity = now
         self.active_label = "AI active " + now.ToLocalTime().ToString("HH:mm")
 
+    def _refused(self, method, intent, grant):
+        """(code, message) when a request that carried the key may not run now, else None: the connection was turned off,
+        the password isn't unlocked, or the AI permissions refuse it. Asked when the request arrives and when its turn on
+        the UI thread comes (the user may have clicked in between)."""
+        if not self.running:
+            return ("TBC.UNAVAILABLE", "The user turned this TBC window's AI connection off before the request's turn "
+                                       "came. Nothing ran.")
+        perms, pw = _state()
+        if method not in ("ping", "unlock_session") and not pw.granted(grant):
+            return ("TBC.PASSWORD_REQUIRED", "This TBC session has a password (set on its TBC MCP ribbon tab). Ask the "
+                                             "user for it, then call tbc_session action=unlock with it. Nothing was run.")
+        return perms.refusal(method, intent)
+
     def _handle_line(self, line):
         """Parse one request, check the key, the password grant and the AI permission level, run the handler.
 
         Returns (reply JSON line, meta) where meta {method, id, finished_at, duration_ms, ended, code} describes a
         request that ran (for finished_after_caller_left), else None. Never raises.
         Order (as Civil 3D MCP's HandleRawRequestAsync): JSON -> key (a ping without it gets a limited answer) ->
-        activity note -> password grant -> pause / permission level -> handler, with the pause and level checked
-        again when the request's turn on the UI thread comes.
+        activity note -> password grant -> pause / permission level -> handler, with everything after the key checked
+        again (_refused) when the request's turn on the UI thread comes.
+        TBC.INVALID_REQUEST means nothing ran: whatever goes wrong once the handler was called is TBC.ERROR.
         """
         rid = None
         try:
+            if _too_deep(line):
+                raise Exception("Request nested more than %d brackets deep." % MAX_NESTING)
             req = json.loads(line)
             if not isinstance(req, dict):
                 raise Exception("a request is one JSON object")
@@ -1344,13 +1539,8 @@ class BridgeServer(object):
                                    "restart the MCP server, or turn the AI connection off and on in TBC." % SESSIONS_DIR}), None
             if method != "ping":
                 self._note_activity()
-            perms, pw = _state()
-            if method not in ("ping", "unlock_session") and not pw.granted(req.get("grant")):
-                return json.dumps({"id": rid, "ok": False, "code": "TBC.PASSWORD_REQUIRED", "error":
-                                   "This TBC session has a password (set on its TBC MCP ribbon tab). Ask the user for "
-                                   "it, then call tbc_session action=unlock with it. Nothing was run."}), None
-            intent = _intent(method, params)
-            refusal = perms.refusal(method, intent)
+            intent, grant = _intent(method, params), req.get("grant")
+            refusal = self._refused(method, intent, grant)
             if refusal:
                 return json.dumps({"id": rid, "ok": False, "code": refusal[0], "error": refusal[1]}), None
             # Only attributes named h_<method> are reachable, so helper methods on TbcHandlers can't be called.
@@ -1359,53 +1549,96 @@ class BridgeServer(object):
                 return json.dumps({"id": rid, "ok": False, "code": "TBC.METHOD_NOT_FOUND",
                                    "error": "unknown method: " + method}), None
             if getattr(fn, "async_ui", False) and self.dispatcher is not None:
-                # fire-and-forget on the UI thread (e.g. commands that open dialogs); the level is checked again there
+                # fire-and-forget on the UI thread (e.g. commands that open dialogs); checked again there
                 def later():
-                    if perms.refusal(method, intent) is None:
+                    again = self._refused(method, intent, grant)
+                    if again:
+                        _log("%s (%s) not run: %s" % (method, rid, again[0]))
+                    else:
                         _safe_call(fn, params)
                 self.dispatcher.BeginInvoke(DispatcherPriority.Background, Action(later))
                 return json.dumps({"id": rid, "ok": True, "result": {"queued": True}}), None
             box = {}
             started = DateTime.UtcNow
             def work():
-                """Run the handler (on the UI thread) and store its result, or the error, in box."""
-                again = perms.refusal(method, intent)  # the user may have paused or lowered the level meanwhile
-                if again:
-                    box["refused"] = again
-                    return None
-                self.current = {"method": method, "id": rid, "since": DateTime.UtcNow}
+                """Run the handler (on the UI thread) and store its result, or the error, in box. Nothing may escape into
+                TBC, sys.exit() in the AI's code included (SystemExit is not an Exception)."""
+                outer = self.current  # another request can be waiting on a popup while this one runs
                 try:
+                    again = self._refused(method, intent, grant)
+                    if again:
+                        box["refused"] = again
+                        return None
+                    if method != "ping":  # ping reports the request that is running, not itself
+                        self.current = {"method": method, "id": rid, "since": DateTime.UtcNow}
                     box["result"] = fn(params)
                 except CodedError as ex:
                     box["coded"] = (ex.code, str(ex))
-                except Exception as ex:
+                except BaseException as ex:
                     box["error"] = _err_text(ex)
+                    if isinstance(ex, SystemExit):
+                        box["error"] += " (sys.exit() doesn't end code inside TBC: let it run to its end, or raise an error)"
                     box["traceback"] = traceback.format_exc()
                 finally:
-                    self.current = None
+                    self.current = outer
                 return None
             if self.dispatcher is not None:
                 # Background priority: run only when TBC's UI thread has nothing more important to do. Invoke blocks
                 # this connection thread until work() has finished on the UI thread.
-                self.dispatcher.Invoke(DispatcherPriority.Background, Func[Object](work))
+                try:
+                    self.dispatcher.Invoke(DispatcherPriority.Background, Func[Object](work))
+                except Exception as ex:
+                    if not box:
+                        box["error"] = "TBC's UI thread didn't run the request: " + _err_text(ex)
             else:
                 work()
+            if not box:  # e.g. TBC is closing and its UI thread takes no more work
+                box["error"] = "TBC ended the request without an answer. Check the project before doing it again."
             self.answered += 1
             meta = {"method": method, "id": rid, "finished_at": DateTime.UtcNow.ToString("o"),
                     "duration_ms": int((DateTime.UtcNow - started).TotalMilliseconds), "ended": "completed", "code": None}
             if "refused" in box:
                 return json.dumps({"id": rid, "ok": False, "code": box["refused"][0], "error": box["refused"][1]}), None
             if "coded" in box:
-                return json.dumps({"id": rid, "ok": False, "code": box["coded"][0], "error": box["coded"][1]}), None
+                meta["ended"], meta["code"] = "error", box["coded"][0]
+                return json.dumps({"id": rid, "ok": False, "code": box["coded"][0], "error": box["coded"][1]}), \
+                    meta if box["coded"][0] == "TBC.ERROR" else None
             if "error" in box:
                 meta["ended"], meta["code"] = "error", "TBC.ERROR"
                 return json.dumps({"id": rid, "ok": False, "code": "TBC.ERROR", "error": box["error"],
                                    "traceback": box.get("traceback")}), meta
             # jsonable() turns .NET values (UInt32, Point3D, enums, collections ...) into JSON-safe Python values.
-            return json.dumps({"id": rid, "ok": True, "result": jsonable(box.get("result"))}), meta
+            try:
+                return json.dumps({"id": rid, "ok": True, "result": jsonable(box.get("result"))}), meta
+            except Exception as ex:
+                meta["ended"], meta["code"] = "error", "TBC.ERROR"
+                return json.dumps({"id": rid, "ok": False, "code": "TBC.ERROR", "error":
+                                   "%s ran, but its answer couldn't be sent (%s). A change it made may be in the project: "
+                                   "check before doing it again." % (method, _err_text(ex))}), meta
         except Exception as ex:
             return json.dumps({"id": rid, "ok": False, "code": "TBC.INVALID_REQUEST", "error": _err_text(ex),
                                "traceback": traceback.format_exc()}), None
+
+
+# Everything in a JSON text but its brackets: strings (escaped quotes too; an unfinished one runs to the end), then the rest
+_NOT_BRACKETS = Regex(r'"(?>[^"\\]+|\\.)*\\?(?:"|\z)|[^"\[\]{}]+', RegexOptions.Singleline | RegexOptions.Compiled)
+
+
+def _too_deep(line):
+    """True when `line` nests brackets more than MAX_NESTING deep. json.loads calls itself for every level, and .NET ends
+    the whole program when that uses up the thread's stack, so this is checked first, before the key can be."""
+    brackets = _NOT_BRACKETS.Replace(line, "")
+    if brackets.count("[") + brackets.count("{") <= MAX_NESTING:
+        return False
+    depth = 0
+    for ch in brackets:
+        if ch in "[{":
+            depth += 1
+            if depth > MAX_NESTING:
+                return True
+        else:
+            depth -= 1
+    return False
 
 
 def _remove_stale_sessions():
@@ -1435,11 +1668,11 @@ def _remove_stale_sessions():
 # Small helpers for the server
 # ---------------------------------------------------------------------------
 def _safe_call(fn, params):
-    """Call fn(params) and swallow any error. Used for @async_ui handlers, whose reply was already sent."""
+    """Call fn(params) and only log an error. Used for @async_ui handlers, whose reply was already sent."""
     try:
         fn(params)
-    except:
-        pass
+    except BaseException as ex:
+        _log("%s (%s) failed after it was queued: %s" % (fn.__name__[2:], params.get("key"), _err_text(ex)))
 
 
 def _pid():
@@ -1486,7 +1719,10 @@ def jsonable(v, depth=2):
     Rules: NaN/infinity -> None (not valid JSON; e.g. the undefined Z of a 2D point); .NET ints/floats/bools ->
     Python ones; enums, Guid, DateTime, TimeSpan, String -> str; Point3D -> {"x","y","z"} (meters, unconverted);
     System.Drawing.Color -> "#RRGGBB"; other .NET enumerables -> list of at most 200 items plus "...".
+    Raises when Python lists/dicts are nested more than about 60 deep (one that contains itself never ends).
     """
+    if depth < -60:
+        raise ValueError("lists or dicts nested more than 60 deep (or one that contains itself)")
     if v is None or isinstance(v, (bool, str)):
         return v
     if isinstance(v, float):
@@ -1737,7 +1973,7 @@ class TbcHandlers(object):
             last = getattr(srv, "last_activity", None)
             r["last_activity"] = last.ToString("o") if last else None
             cur = getattr(srv, "current", None)
-            if cur and cur.get("method") != "ping":
+            if cur:
                 r["current"] = {"method": cur["method"], "id": cur["id"],
                                 "seconds": round((DateTime.UtcNow - cur["since"]).TotalSeconds, 1)}
             r["finished_after_caller_left"] = list(getattr(srv, "finished_after_caller_left", []))
@@ -2130,7 +2366,7 @@ class TbcHandlers(object):
 
         Params: key (from list_commands), args (list, passed as a .NET Object[]; usually empty).
         The reply {"queued": true} is sent before the command runs, because of panels or dialogs the command
-        may open, which would hold up a synchronous UI-thread call. Errors are swallowed (_safe_call); the server's
+        may open, which would hold up a synchronous UI-thread call. Errors only go to the log (_safe_call); the server's
         run_command tool checks the license, known-danger confirmation, idle state and pacing before calling this.
         """
         args = p.get("args") or []
@@ -2139,7 +2375,8 @@ class TbcHandlers(object):
     def h_execute_python(self, p):
         """Run IronPython code inside TBC on the UI thread and return what it printed and assigned to `result`.
 
-        Params: code (source text), transaction (default True).
+        Params: code (source text), transaction (default True), rollback (default False: a query, never committed),
+        intent (what the code does, for the permission check before this runs: see _intent).
         Namespace (fresh dict each call, nothing persists between calls): clr, project and prj (current project or
         None), wv (its WorldView or None), bridge (this TbcHandlers, for factor/lookup/walk/transact ...), jsonable,
         result (None), plus whichever of TbcPoint, Point3D, Layer, Project, Model3D, GlobalSelection, TrimbleOffice,
@@ -2147,7 +2384,13 @@ class TbcHandlers(object):
         it defines see these names (the ipy helpers rely on that).
         With a project open and transaction True the code runs inside transact() as the undo step "MCP: python";
         an exception rolls it back. Errors propagate and become an ok=false reply with the traceback.
-        Returns {stdout: last 20000 characters printed, result: jsonable(result, depth 3)}.
+        With rollback True the code gets a `bridge` that refuses to change anything (QueryHandlers) and may not use the
+        names in QUERY_REFUSES.
+        The AI's own code and saved scripts (intent query or code) run with a recursion limit:
+        IronPython has none, and .NET ends TBC when a function that never stops calling itself uses up the stack. Every
+        level of an exception on its way out takes some 15-20 KB of TBC's 4 MB, hence the low number. The limit counts for
+        the whole IronPython engine, so it is put back right after; the server's own modules run without it.
+        Returns {stdout: last 20000 characters printed, result: jsonable(result, depth 3)[, rolled_back]}.
         The MCP server can disable its execute_python tool (TBC_MCP_ALLOW_PYTHON=0), but run_ipy() and other
         server internals use this method too.
         """
@@ -2165,10 +2408,21 @@ class TbcHandlers(object):
                 ns[name] = globals()[name]
         code = p["code"]
         rollback = bool(p.get("rollback"))
+        if rollback:
+            m = _QUERY_REFUSES.Match(code)
+            if m.Success:
+                raise CodedError("TBC.INVALID_INPUT", "This code runs as a query, which must not change anything, but it "
+                                 "uses .%s, which can't be rolled back. Nothing ran. Leave it out to look things up, or run "
+                                 "the code without read_only when a change is wanted." % m.Groups[1].Value)
+            ns["bridge"] = QueryHandlers(self.fallback_project)
+        own_code = _intent("execute_python", p) in ("query", "code")
+        limit = sys.getrecursionlimit()
         # print() output is captured by swapping sys.stdout; restored in `finally` even if the code raises.
         buf = StringIO()
         old = sys.stdout
         sys.stdout = buf
+        if own_code:
+            sys.setrecursionlimit(PYTHON_RECURSION_LIMIT)
         try:
             def run():
                 """Compile and run the code in ns ("<mcp>" is the file name shown in tracebacks)."""
@@ -2182,9 +2436,33 @@ class TbcHandlers(object):
                 self.transact(prj, "MCP: python", run)
             else:
                 run()
+            try:
+                result = jsonable(ns.get("result"), 3)
+            except Exception as ex:
+                raise CodedError("TBC.ERROR", "The code ran to its end, but its `result` couldn't be turned into an answer "
+                                 "(%s). %s" % (_err_text(ex), "It was a query: nothing it did was kept." if rollback else
+                                               "What it changed is in the project: check before running it again."))
         finally:
             sys.stdout = old
-        out = {"stdout": buf.getvalue()[-20000:], "result": jsonable(ns.get("result"), 3)}
+            if own_code:
+                sys.setrecursionlimit(limit)
+        out = {"stdout": buf.getvalue()[-20000:], "result": result}
         if rollback:
             out["rolled_back"] = prj is not None
         return out
+
+
+class QueryHandlers(TbcHandlers):
+    """The `bridge` a query gets: reads as usual, but every method that changes the project (WRITE_METHODS), transact and
+    running more code are refused, so a change can't be committed on its own inside the query's transaction."""
+
+
+def _refuse_in_query(name):
+    def refuse(self, *args):
+        raise CodedError("TBC.INVALID_INPUT", "bridge.%s changes the project, and this code runs as a query, which must "
+                         "not change anything. Nothing was kept. Run the code without read_only when a change is wanted." % name)
+    return refuse
+
+
+for _name in ["h_" + m for m in WRITE_METHODS] + ["h_execute_python", "transact"]:
+    setattr(QueryHandlers, _name, _refuse_in_query(_name))

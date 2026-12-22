@@ -25,6 +25,10 @@ What it checks
     - a popup waiting for an answer isn't "computing" (tbc_busy); the known OK-only information popup is answered
       with OK by call_bridge_watched, ui_after and safe_dismiss; an unknown one is reported, never pressed
     - the live suites record a FAIL for a popup left open after a test, and run MANUAL tests only on request
+    - sessions, error codes and outcomes (also of calls of several steps), failure advice, big answers, the briefing
+    - popups: the safest button first, progress windows never pressed, the license guard on every way to press a button,
+      standard Windows dialogs under the user's permission level
+    - create_points stops at a TBC error; the macro and the server name the same write methods and bridge version
 
 Pass / fail
     PASS/FAIL per check; exit code 0 when all pass, else 1. Nothing outside temporary folders is written.
@@ -204,10 +208,12 @@ def grid_ipy(module, action, args, **k):
     if action == "grid_click":
         state["clicked"] = True
         return {"row": 600}
+    if action == "state":
+        return {"modal_dialogs": [], "calculating": False}  # the idle check before the edit
     raise AssertionError(action)
 
 
-with patched(S, run_ipy=grid_ipy, ui_after=lambda *a, **k: {}):
+with patched(S, run_ipy=grid_ipy, ui_after=lambda *a, **k: {}, native_dialogs=lambda **k: []):
     r = S.t_ui_grid({"action": "set", "row": 600, "column": "Chk", "value": True})
 check(r.get("clicked") and r.get("now") is True and "warning" not in r, "ui_grid set finds row 600 after the click: %s" % r)
 
@@ -274,6 +280,12 @@ rec = S.t_memory({"action": "add", "text": "Fake Command acts immediately, no pa
 check(rec["topic"] == "fakecmd" and "panels" in rec["tags"], "the lesson's topic is the command, the given topic a tag: %s" % rec)
 check(raises(lambda: S.check_known_danger("fakecmd", False), "confirm needed"), "...so the confirm gate now applies to the command")
 check("fakecmd" in rec.get("note", ""), "...and the warning names the command")
+damaged = os.path.join(general, "commands", "brokencmd.json")
+with open(damaged, "w") as f:
+    f.write("{half")
+rec = S.t_memory({"action": "add", "text": "Its second box takes a slope in percent", "command": "brokencmd"})
+check(rec.get("id") and "is saved" in rec.get("command_note", "") and open(damaged).read() == "{half",
+      "a lesson for a command whose record is damaged is still saved, and the answer says what wasn't: %s" % rec.get("command_note"))
 
 # --- 8. live-suite helpers: --keep, results file ----------------------------------------------------------------
 import tbc_testkit as T  # noqa: E402
@@ -535,7 +547,12 @@ check(AN.outcome_of("TBC.ERROR") == "not_started", "nothing that changes the pro
 AN.track_write()
 check(AN.outcome_of("TBC.ERROR") == "failed" and AN.outcome_of("TBC.TIMEOUT") == "unknown",
       "after a change was sent: an error is failed, a timeout unknown")
-check(AN.outcome_of("TBC.PAUSED") == "not_started", "a pause refusal is not_started even after other requests")
+check(AN.outcome_of("TBC.PAUSED") == "unknown" and AN.outcome_of("TBC.PAUSED", "not_started") == "unknown",
+      "a pause refusal after an earlier change of the same call was carried out is unknown, not not_started")
+AN.start_call()
+AN.track_write("r1")
+AN.untrack_write("r1")
+check(AN.outcome_of("TBC.PAUSED") == "not_started", "...and not_started when the refused request was the only one")
 AN.advise("create_layer", {"name": "X"}, "TBC.ERROR", "boom", "failed")
 adv = AN.advise("create_layer", {"name": "X"}, "TBC.ERROR", "boom", "failed")
 check(adv and adv.get("repeat_count") == 2 and "won't help" in adv["note"], "the same failure twice -> a repeat note")
@@ -559,8 +576,8 @@ check(len(init["instructions"]) <= S.MAX_INSTRUCTIONS_CHARS < 4096 and init["pro
       "instructions under 3,900 characters (%d); protocol 2025-11-25 accepted" % len(init["instructions"]))
 check(init["instructions"].split("\n")[1].startswith("FIRST in every chat, read the skill 'working_safely_in_tbc'"),
       "the instructions' second line sends the AI to the briefing skill")
-check(re.match(r"^\d\d\.\d+(\.\d+)?$", "26.20.1") and ("20" + "26.20.1") == "2026.20.1",
-      "a TBC DisplayVersion with a service pack (26.20.1) is named 2026.20.1")
+check([S.release_name(x) for x in ("26.10", "26.20.1", "2027.10", "beta")] == ["2026.10", "2026.20.1", "2027.10", "beta"],
+      "a TBC DisplayVersion with a service pack (26.20.1) is named 2026.20.1; unknown formats stay as they are")
 os.makedirs(os.path.dirname(K.MEMORY), exist_ok=True)
 with open(K.MEMORY, "a", encoding="utf-8") as f:
     f.write(json.dumps({"id": 5001, "topic": "import", "tags": ["import", "csv"], "text": "Import lesson"}) + "\n")
@@ -582,15 +599,280 @@ check(res["isError"] and res["_meta"]["errorCode"] == "TBC.OBJECT_NOT_FOUND" and
 # --- 16. 0.6.0: the user's rules come with the first result when the briefing skill wasn't read ------------------
 K.add_pref("Close the panels you opened when done")
 S._briefing.update(read=False, sent=False)
-first, second = {"a": 1}, {"b": 2}
-S.with_briefing("list_layers", first)
-S.with_briefing("list_layers", second)
+first, second = S.briefing_for("list_layers", {"a": 1}), S.briefing_for("list_layers", {"b": 2})
 check("Close the panels you opened" in first.get("for_this_user", "") and "read_first" in first
-      and "for_this_user" not in second, "the first result of a chat that skipped working_safely_in_tbc brings the rules, once")
+      and not second, "the first result of a chat that skipped working_safely_in_tbc brings the rules, once")
 S._briefing.update(read=True, sent=False)
-third = {"c": 3}
-S.with_briefing("list_layers", third)
-check("for_this_user" not in third, "...and none once the skill was read")
+check(not S.briefing_for("list_layers", {"c": 3}), "...and none once the skill was read")
+S._briefing.update(read=False, sent=False)
+for i in range(40):
+    K.add_pref("Rule number %d: %s" % (i, " ".join("word%d%d" % (i, j) for j in range(12))))
+whole = K.knowledge_briefing()
+
+
+def call_tool(name, args=None):
+    """One tools/call through handle(): the result, and its first text block parsed as JSON (None for an error)."""
+    r = S.handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": args or {}}})
+    return r, (None if r["isError"] else json.loads(r["content"][0]["text"]))
+
+
+with patched(S, call_bridge=lambda *a, **k: big):
+    r, v = call_tool("list_points")
+check(len(whole) > 2000 and v["for_this_user"] == whole and v["truncated"] and AN.size_of(v) <= AN.MAX_INLINE_BYTES,
+      "the rules come whole with a first answer that is too big to send, and the answer still fits (%d bytes)" % AN.size_of(v))
+S._briefing.update(read=True, sent=True)
+
+# --- 17. outcomes of whole tool calls ------------------------------------------------------------------------------
+write_session(1001, 1)
+replies = []          # what the stand-in bridge answers, in order: a dict, or "cut" for half an answer
+
+
+def fake_connection(*a, **k):
+    """socket.create_connection stand-in: the next prepared reply."""
+    rep = replies.pop(0)
+    return FakeSock(b'{"id": "x", "ok": tr' if rep == "cut" else (json.dumps(rep) + "\n").encode("utf-8"))
+
+
+OK_ = {"id": 1, "ok": True, "result": {"result": None}}
+ERR = {"id": 1, "ok": False, "code": "TBC.ERROR", "error": "boom"}
+PAUSED = {"id": 1, "ok": False, "code": "TBC.PAUSED", "error": "The user has paused the AI."}
+
+
+def outcome(name, args, *reps):
+    """Outcome of a tool call whose bridge requests get these replies."""
+    replies[:] = list(reps)
+    with patched(S, pid_alive=alive), patched(S.socket, create_connection=fake_connection):
+        r, _ = call_tool(name, args)
+    return r["_meta"].get("outcome"), r["_meta"].get("errorCode")
+
+
+check(outcome("create_linestring", {"vertices": []}, ERR) == ("failed", "TBC.ERROR"),
+      "an error of a change sent from the helper thread is failed, not not_started")
+check(outcome("create_linestring", {"vertices": []}, "cut") == ("unknown", "TBC.CONNECTION_LOST"),
+      "half an answer to a change: connection lost, outcome unknown")
+check(outcome("create_linestring", {"vertices": []}, PAUSED) == ("not_started", "TBC.PAUSED"),
+      "a change the bridge refused is not_started")
+check(outcome("list_layers", {}, ERR) == ("not_started", "TBC.ERROR"), "a failed read changed nothing")
+
+
+def two_steps(a):
+    """A made-up tool of several steps: a change that works, then the given second step."""
+    S.call_bridge("create_layer", {"name": "X"})
+    a["second"]()
+
+
+def fail_key():
+    """A mistake in our own code after the change."""
+    return {}["missing"]
+
+
+S.TOOL_MAP["zz_two_steps"] = ("zz_two_steps", "", {}, two_steps, {"readOnlyHint": False})
+check(outcome("zz_two_steps", {"second": lambda: S.call_bridge("create_layer", {"name": "Y"})}, OK_, PAUSED)[0] == "unknown",
+      "refused at the second step, after the first was carried out: unknown")
+check(outcome("zz_two_steps", {"second": fail_key}, OK_) == ("unknown", "TBC.ERROR"),
+      "a KeyError after a change isn't 'invalid input, nothing ran'")
+check(outcome("zz_two_steps", {"second": lambda: S.check_known_danger("fakecmd", False)}, OK_)[0] == "unknown",
+      "a refusal by the server itself after a change is unknown too")
+del S.TOOL_MAP["zz_two_steps"]
+check(outcome("run_command", {}) == ("not_started", "TBC.INVALID_INPUT"), "a missing argument before anything was sent is not_started")
+for n in os.listdir(sdir):
+    os.remove(os.path.join(sdir, n))
+clicked.clear()
+with patched(S, call_bridge=blocked_bridge, dialogs_snapshot=lambda *a, **k: [dict(proj_popup, title="Something Else", buttons=["Yes", "No"])]):
+    try:
+        S.call_bridge_watched("create_points", {}, first_wait=0.1, poll=0.1)
+        check(False, "a popup inside a change raises")
+    except S.BridgeError as ex:
+        check(ex.outcome == "unknown", "a popup inside a change: the change may be made, outcome unknown")
+clicked.set()
+
+
+def delete_bridge(method, params=None, timeout=None):
+    """Stand-in for call_bridge: both objects exist before and one of them after the Delete command."""
+    if method == "execute_python" and "FileProperties" in params["code"]:
+        return {"result": []}
+    if method == "execute_python":
+        delete_bridge.n += 1
+        return {"result": [11, 12] if delete_bridge.n == 1 else [12]}
+    return {}
+
+
+delete_bridge.n = 0
+quiet = dict(wait_idle=lambda *a, **k: 0, dialogs_snapshot=lambda *a, **k: [], pace_command=lambda: None)
+with patched(S, call_bridge=delete_bridge, check_license=lambda k: None, **quiet), patched(S.time, sleep=lambda s: None):
+    try:
+        S.t_delete_entities({"serials": [11, 12]})
+        check(False, "a partial delete raises")
+    except S.BridgeError as ex:
+        check(ex.outcome == "failed" and "left 1 of 2" in str(ex), "a partial delete says failed and what is left: %s" % ex)
+
+# --- 18. popups: which button, progress windows, license guard, native dialogs --------------------------------------
+save_q = {"index": 0, "title": "TBC", "message": "Save changes?", "buttons": ["Yes", "No", "Cancel"]}
+used = []
+with patched(S, run_ipy=lambda m, a, args, **k: used.append(args.get("button")) or {}, dialogs_snapshot=lambda *a, **k: []), \
+        patched(S.time, sleep=lambda s: None):
+    S.safe_dismiss([save_q])
+    S.safe_dismiss([dict(save_q, buttons=["Yes", "No"])])
+check(used == ["Cancel", "No"], "dismissing 'Save changes?' presses Cancel, and No only when there is nothing better: %s" % used)
+check(all(S.is_busy_dialog(d) for d in (
+    {"title": "Importing File", "message": "", "buttons": ["Cancel"]},
+    {"title": "", "message": "", "type": "Trimble.Vce.UI.ProgressForm", "buttons": ["Cancel"]},
+    {"title": "", "message": "", "type": "Trimble.Vce.UI.ProgressDialog`1[[System.Int32, mscorlib]]", "buttons": ["Hide", "Cancel"]})),
+      "progress windows are recognised by their words and by TBC's own window classes")
+check(not any(S.is_busy_dialog(d) for d in (save_q, dict(proj_popup),
+      {"title": "Importing File", "message": "Overwrite?", "buttons": ["Yes", "No"]},
+      {"title": "", "message": "Done", "type": "Trimble.Vce.UI.ProgressForm", "buttons": ["OK"]})),
+      "...and questions, or a progress window that is done and waits for OK, are not")
+importing = {"index": 0, "title": "Importing File", "message": "", "buttons": ["Cancel"]}
+with patched(S, ui_state=lambda *a, **k: {"calculating": False}):
+    with patched(S, dialogs_snapshot=lambda *a, **k: [importing, dict(save_q, index=1)]):
+        check(S.tbc_busy() is False, "a question in front of a progress window needs an answer: not 'computing'")
+    with patched(S, dialogs_snapshot=lambda *a, **k: [importing, {"index": 1, "title": "Tool", "wpf": True, "buttons": ["OK"]}]):
+        check(S.tbc_busy() is True, "...but a WPF tool window beside a progress window doesn't end the wait")
+lic = {"index": 0, "title": "License Manager", "message": "", "buttons": ["Activate", "Cancel"]}
+pressed = []
+with patched(S, run_ipy=lambda m, a, args, **k: pressed.append(args.get("button") or args.get("press")) or {},
+             ui_after=lambda *a, **k: {}, ui_state=lambda *a, **k: {}, native_dialogs=lambda **k: [],
+             **dict(quiet, dialogs_snapshot=lambda *a, **k: [lic])), patched(S.time, sleep=lambda s: None):
+    for what, fn in (("command_ui_click", lambda: S.t_command_ui_click({"button": "Activate", "scope": "dialog:0"})),
+                     ("command_ui_fill press", lambda: S.t_command_ui_fill({"values": [], "press": "Activate", "scope": "dialog:0"})),
+                     ("tbc_dialogs fill", lambda: S.t_tbc_dialogs({"action": "fill", "values": [["Key", "1"]]})),
+                     ("tbc_dialogs click", lambda: S.t_tbc_dialogs({"action": "click", "button": "Activate"}))):
+        check(raises(fn, "license popup") and not pressed, "%s can't press Activate on a license popup" % what)
+    S.t_command_ui_click({"button": "&Cancel", "scope": "dialog:0"})
+    S.t_tbc_dialogs({"action": "click", "button": "Activate", "force": True})
+check(pressed == ["&Cancel", "Activate"], "...backing out, and force=true when the user asked, still work: %s" % pressed)
+with patched(S, dialogs_snapshot=lambda *a, **k: [importing], run_ipy=lambda *a, **k: pressed.append("x")):
+    check(raises(lambda: S.t_tbc_dialogs({"action": "click", "button": "Cancel"}), "progress window") and "x" not in pressed,
+          "Cancel on a progress window is refused")
+if os.name == "nt":
+    asked = []
+
+    def refusing(method, params=None, timeout=None, counts=True):
+        """Stand-in for call_bridge: the user has paused the AI."""
+        asked.append((params.get("intent"), counts))
+        raise S.BridgeError("The user has paused the AI", code="TBC.PAUSED", outcome="not_started")
+
+    with patched(S, read_info=lambda: {"pid": 4}, call_bridge=refusing):
+        n = sum(raises(f, "paused") for f in (lambda: S.native_dialogs(click="OK"), lambda: S.native_dialogs(close_hwnd=1),
+                                              lambda: S.native_dialogs(set_file="C:\\x.txt")))
+        check(n == 3 and asked == [("edit", False)] * 3 and S.native_dialogs() == [],
+              "presses in standard Windows dialogs obey Pause and the permission level; listing them doesn't ask")
+with patched(S, dialogs_snapshot=lambda *a, **k: [save_q], wait_idle=lambda *a, **k: 0, check_license=lambda k: None,
+             call_bridge=lambda *a, **k: pressed.append("ran")):
+    check(raises(lambda: S.t_run_command({"key": "zz"}), "already open") and "ran" not in pressed,
+          "run_command doesn't start a command behind an open popup")
+waits = []
+with patched(S, wait_idle=lambda *a, **k: waits.append(1), run_ipy=lambda *a, **k: {"row_values": {}, "column": "C"},
+             ui_after=lambda *a, **k: {}), patched(S.time, sleep=lambda s: None):
+    S.t_command_ui_close({})
+    S.t_ui_grid({"action": "click", "row": 0, "column": "C"})
+check(len(waits) == 2, "command_ui_close and ui_grid wait until TBC is idle")
+with patched(S, ui_state=lambda scope=None, *a, **k: {"modal_dialogs": [{"index": 0, "title": "T", "type": "X.Y"}]} if scope is None
+             else {"fields": [{"id": "a", "kind": "text", "label": "This needs another license", "value": "abc"}], "texts": ["More"]},
+             native_dialogs=lambda **k: []):
+    d = S.dialogs_snapshot()[0]
+check(d["message"] == "This needs another license abc More" and d["type"] == "X.Y" and S.is_license_dialog(d),
+      "a popup's message includes captions that belong to a text box: %s" % d["message"])
+tries = []
+
+
+def late_button(module, action, args, **k):
+    """Stand-in: the button is still disabled right after the fill and enabled when asked again."""
+    tries.append(action)
+    if action == "fill":
+        return {"set": [], "errors": [{"field": "Add", "error": "Button 'Add' is disabled, so nothing was pressed."}]}
+    return {"pressed": "Add"}
+
+
+with patched(S, run_ipy=late_button, guard_fill=lambda p: None, ui_after=lambda *a, **k: {"seen": 1}, **quiet), \
+        patched(S.time, sleep=lambda s: None):
+    r = S.t_command_ui_fill({"values": [["A", 1]], "press": "Add"})
+check(r["pressed"] == "Add" and not r["errors"] and r["after"] == {"seen": 1} and tries == ["fill", "click"],
+      "a button TBC enables a moment after the last entry is pressed on the second try")
+
+# --- 19. guard_fill by id and shortened label ------------------------------------------------------------------------
+panel = {"command": {"key": "DivideArea"}, "fields": [{"id": "originEdit", "label": "Origin", "value": ""},
+                                                     {"id": "areaBox", "label": "Area to Divide", "value": ""}]}
+with patched(S, ui_state=lambda *a, **k: panel):
+    check(raises(lambda: S.guard_fill([["originEdit", "1"]]), "first") and raises(lambda: S.guard_fill([["Orig", "1"]]), "first"),
+          "guard_fill also sees the trigger field by its id and by the start of its label")
+    check(S.guard_fill([["areaBox", 5], ["Orig", "1"]]) is None, "...and the required field by its id")
+
+# --- 20. create_points: duplicates inside a call, TBC errors on the way ------------------------------------------------
+created[:] = []
+xy = {"easting": 10500, "northing": 20500}
+with patched(S, call_bridge=points_bridge):
+    check(raises(lambda: S.t_create_points({"points": [dict(xy, name="A1"), dict(xy, name="A1")]}), "more than once") and not created,
+          "the same ID twice in one call is refused")
+    S.t_create_points({"points": [dict(xy), dict(xy, name="7"), dict(xy)]})
+    check(created == [["8", "7", "9"]], "free numbers skip an ID given to another point of the call: %s" % created)
+    check(raises(lambda: S.t_create_points({"points": [dict(xy, name="21"), dict(xy)], "start_id": 21}), "already exist"),
+          "...and counting from start_id into one is refused")
+entered, closed = [], []
+
+
+def panel_fill(a):
+    """Stand-in for command_ui_fill: TBC shows an error report at the second point."""
+    entered.append(a["values"][0][1])
+    return {"pressed": "Add", "after": {"tbc_error": [{"title": "Error"}]} if len(entered) == 2 else {}}
+
+
+coded = [dict(xy, feature_code="EP") for _ in range(4)]
+with patched(S, call_bridge=points_bridge, t_command_ui_open=lambda a: {"command": {"key": "addpoint"}},
+             t_command_ui_fill=panel_fill, _close_pane=lambda: closed.append(1)):
+    r = S.t_create_points({"points": [dict(x) for x in coded]})
+    check(entered == ["7", "8"] and r["created"] == 1 and r["ids"] == ["7"] and "stopped" in r and not closed,
+          "create_points stops at a TBC error report, doesn't count that point and leaves the report on screen: %s" % r.get("stopped"))
+    entered[:] = []
+    with patched(S, t_command_ui_fill=lambda a: (entered.append(1), {"after": {}})[1] if len(entered) < 2 else fail_key_bridge()):
+        fail_key_bridge = lambda: (_ for _ in ()).throw(S.BridgeError("Timed out waiting for TBC", code="TBC.TIMEOUT"))  # noqa: E731
+        check(raises(lambda: S.t_create_points({"points": [dict(x) for x in coded]}), "2 of 4 points were created before it (7, 8)")
+              and closed, "...and an exception half-way says how many points were made")
+
+# --- 21. import refusals, scripts, manual connection, session folder ----------------------------------------------------
+opened[:] = []
+with patched(S, t_command_ui_open=lambda a: opened.append(a["key"])):
+    check(raises(lambda: S.t_import({"action": "import", "folder": work, "files": ["a.csv"]}), "confirm=true")
+          and raises(lambda: S.t_import({"action": "import", "folder": work, "confirm": True}), "list the file names") and not opened,
+          "tbc_import refuses before the Import pane is opened")
+with patched(S, tbc_version=lambda: (_ for _ in ()).throw(S.BridgeError("x"))):
+    r = S.t_script({"action": "save", "name": "zz_script", "description": "d", "mode": "read", "code": "result = 1"})
+    check("CPython only" in r["check"], "a script can be saved while TBC is closed: %s" % r["check"])
+    with patched(S, ALLOW_PYTHON=False):
+        check(raises(lambda: S.t_script({"action": "save", "name": "zz2", "description": "d", "mode": "write", "code": "result = 1"}),
+                     "turned off"), "with TBC_MCP_ALLOW_PYTHON=0 no new script can be saved")
+os.environ.update(TBC_MCP_PORT="47899", TBC_MCP_TOKEN="m" * 32)
+replies[:] = [{"id": 1, "ok": True, "result": {"bridge_version": "0.3.0"}}, OK_, OK_]
+sent[:] = []
+with patched(S.socket, create_connection=fake_connection):
+    S.t_execute_python({"code": "result = 1", "read_only": True})
+del os.environ["TBC_MCP_PORT"], os.environ["TBC_MCP_TOKEN"]
+q = [x for x in sent if x["params"].get("intent") == "query"]
+check(sent[0]["method"] == "ping" and q and q[0]["params"].get("rollback") is True,
+      "a manual connection asks the bridge's version, so a read-only query is still rolled back")
+sd = os.environ.pop("TBC_MCP_SESSIONS_DIR")
+check(not SE.sessions_dir().startswith(os.environ["TBC_MCP_USER_DIR"]) and SE.sessions_dir().endswith("TBC-MCP\\sessions"),
+      "TBC_MCP_USER_DIR doesn't move the session folder (the bridge doesn't know it)")
+os.environ["TBC_MCP_SESSIONS_DIR"] = sd
+
+# --- 22. the macro and the server agree ------------------------------------------------------------------------------
+macro = ast.parse(open(os.path.join(repo, "tbc_macro", "TbcMcpBridge.py"), encoding="utf-8-sig").read())
+consts = {t.id: n.value for n in ast.walk(macro) if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+
+
+def strings(node):
+    """Every string constant in a syntax tree node."""
+    return set(x.value for x in ast.walk(node) if isinstance(x, ast.Constant) and isinstance(x.value, str))
+
+
+check(strings(consts["WRITE_METHODS"]) == S.WRITE_METHODS, "WRITE_METHODS is the same in the macro and the server")
+check(strings(consts["BRIDGE_VERSION"]) == {S.BRIDGE_EXPECTED}, "the server expects the bridge version it is released with")
+refused = strings(consts["QUERY_REFUSES"])
+check({"Save", "SaveAs", "ExecuteCommand", "Commit"} <= refused
+      and all("." + n in S.TOOL_MAP["execute_python"][1] for n in ("Save", "SaveAs", "Commit")),
+      "execute_python's description says what the bridge refuses in a query")
+check(all(len(t[1]) < 4096 for t in S.TOOLS), "every tool description fits in Claude Code's 4,096 characters")
 
 shutil.rmtree(work, ignore_errors=True)
 sys.exit(0 if ok else 1)

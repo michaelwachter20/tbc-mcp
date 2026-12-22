@@ -4,7 +4,7 @@
 Setup(cmdData, macroFileFolder) in tbc_macro\\TbcMcpBridge.py is what TBC calls to register the ribbon button.
 Here an empty stand-in object plays cmdData, so the probe shows which caption and image Setup assigns, that
 _update_ribbon() returns cleanly outside TBC, and the last line the macro wrote to its log
-(%TEMP%\\tbc_mcp_bridge.log).
+(%LOCALAPPDATA%\\TBC-MCP\\bridge.log).
 
 Needs TBC
     No running TBC, but TBC's IronPython 3.4 and DLLs from the TBC install (it imports the bridge macro).

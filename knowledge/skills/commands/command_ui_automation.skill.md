@@ -24,8 +24,13 @@ the raw API doesn't (feature-code processing, defaults, validation). For plain d
 3. `command_ui_fill values=[[label, value], ...] press=<button>`:
    - fill **in the order a user would** (top to bottom); later fields can depend on earlier ones;
    - type values exactly as a user would, in display units (`10500`, `6.5`);
-   - dropdowns take the option text (must be in `options`); checkboxes take true/false.
-4. Check the response: each field's `now` value (TBC reformats, e.g. `10500.000`), `warning`s, and `after`:
+   - dropdowns take the option text (must be in `options`); checkboxes take true/false;
+   - number boxes take only numbers: `6.5` or `1,250.5`, not `50%` or `6.5 ft`;
+   - text replaces what the box holds, also text of several lines. Only "Line commands" boxes (Create COGO) keep what
+     is there and get the new lines added.
+4. Check the response: each field's `now` value (TBC reformats, e.g. `10500.000`), `warning`s, `errors`, and `after`:
+   - `errors` = a field was refused, or the button is disabled: then nothing was pressed. TBC may enable the button a
+     moment later (`command_ui_click`), or the panel still needs something;
    - `after.dialogs` = a popup is waiting -> read `message`, then `tbc_dialogs action=click button=Yes|No|OK`;
    - `after.field_status` = TBC rejected a value.
 5. Verify with read tools (list_points, get_entity, ...). Many panels stay open after Add/Apply and auto-advance
@@ -40,4 +45,9 @@ the raw API doesn't (feature-code processing, defaults, validation). For plain d
 - Fields inside collapsed sections are hidden from `command_ui_open`; pass `include_hidden=true` to see them.
 - Popups are TBC `InternalMessageBox` forms (scope `dialog:0`) or standard Windows dialogs (`native: true`).
 - Buttons are pressed asynchronously so a popup can never hang the bridge; always look at `after`.
+- No command opens while a popup is open: answer or dismiss it first (`tbc_dialogs`). `action=dismiss` presses Cancel,
+  else Close, Abort or No, else closes the popup with X. No button of a progress window can be pressed.
+- Button names are given as shown on screen, also in WPF panels (`Cancel`, not `_Cancel`).
+- Grids: `ui_grid action=set` refuses a read-only cell instead of changing only what is shown.
+- Each press is its own undo step in TBC.
 - Ask the user before pressing buttons that commit big or irreversible changes.

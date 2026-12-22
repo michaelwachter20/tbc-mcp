@@ -27,7 +27,7 @@ flowchart LR
 |---|---|---|
 | **MCP server** (`mcp_server/tbc_mcp_server.py`, `sessions.py`, `answers.py`) | CPython 3.12, a process the AI client starts | Speaks MCP over stdio, holds the 41 tools, the safety layer and the AI's instructions; finds the TBC session and talks to its bridge; outcomes, failure advice, big answers |
 | **Bridge macro** (`tbc_macro/TbcMcpBridge.py`) | IronPython 3.4 inside TBC | A TBC macro and its **TBC MCP** ribbon tab: AI Connection starts a key-protected socket server on 127.0.0.1 (one numbered session per TBC window), AI Permissions and an optional password limit what the AI may do; requests run on TBC's UI thread |
-| **Inside-TBC modules** (`mcp_server/ipy/*.py`) | IronPython 3.4 inside TBC, sent per call | Larger pieces of TBC-side logic: the panel engine (`command_ui.py`), Plan View (`view.py`), license profile (`license.py`), Import/Export panes (`import_export.py`) |
+| **Inside-TBC modules** (`mcp_server/ipy/*.py`) | IronPython 3.4 inside TBC, sent per call | Larger pieces of TBC-side logic: the panel engine (`command_ui.py`), Plan View (`view.py`), license profile (`license.py`), Import/Export panes (`import_export.py`), live API lookup (`api.py`) |
 | **TBC know-how** (`mcp_server/knowledge.py`, `knowledge/` + the learned folder) | CPython | How to drive TBC: skills, saved scripts, lessons, recorded panel layouts, the user's preferences. Built-ins committed with the repo (read only); what is learned goes to `<shared>\tbc` |
 | **Project database** (`mcp_server/projects.py`, `project-db.sql`) | CPython | Everything about one job: one SQLite database per job, filled by Project Analyzer, read and added to by Civil 3D MCP and TBC MCP |
 | **Good practices** (`mcp_server/practices.py`) | CPython | Engineering practice true on every job, `<shared>\practices.json`, shared by the suite |
@@ -105,12 +105,14 @@ Simple tools skip step 4: `list_points`, `create_layer` and the like call a brid
 ## 4. The bridge (inside TBC)
 
 - **Starting and stopping.** `install_macro.ps1` installs the macro (admin: `C:\ProgramData\Trimble\MacroCommands3`
-  isn't writable for users); TBC shows it as Macros > MCP > MCP Bridge, and once TBC is idle the macro adds the
+  isn't writable for users). It always makes the MCP folder new: administrators own it, users may read, and only the
+  user who started the script may write `MCP.dict`, TBC's cache. TBC shows it as Macros > MCP > MCP Bridge, and once TBC is idle the macro adds the
   **TBC MCP** ribbon tab (`_build_tab`). The tab's groups are Infragistics `ControlContainerTool`s hosting WinForms
   panels: TBC treats a click on an ordinary ribbon tool as one of its own commands ("Command 'X' is not available"),
   so the buttons, toggles, labels and password box are plain WinForms controls. **AI Connection** (or the Macros
   button) toggles the connection; a 2 s WinForms timer keeps the lights and texts matched to the real state. When
-  TBC's main window starts closing, the light is set to OFF and the tab removed, before TBC saves its ribbon layout.
+  TBC's main window starts closing, the light is set to OFF and the tab removed, before TBC saves its ribbon layout;
+  when TBC stays open after all, the timer puts them back once the main window was usable for five checks.
 - **Sessions and keys** (as Civil 3D MCP's `SessionAccess.cs`). Turning the connection on binds the first free port
   of 47821-47830 exclusively (session number = port - 47820), makes a 64-hex random key and writes
   `%LOCALAPPDATA%\TBC-MCP\sessions\<pid>.json` `{protocol, sessionNumber, host, port, processId, key, startedAtUtc,
@@ -121,15 +123,20 @@ Simple tools skip step 4: `list_points`, `create_layer` and the like call a brid
   `%LOCALAPPDATA%\TBC-MCP\ai-permissions.json` (no file = Edit + Python, a damaged one = Read only). Each request's
   intent (`_intent`): read and query pass at every level, edit (the write handlers, `run_command`, the panel
   engine's presses) needs Edit, code (Python that may change the project) needs Edit + Python; Pause lets only
-  `ping` and `unlock_session` through. Checked when the request arrives and again on the UI thread.
+  `ping` and `unlock_session` through. Python run with a transaction that is kept always counts as code. Checked when
+  the request arrives and again on the UI thread, with the password and whether the connection is still on
+  (`_refused`; turned off: `TBC.UNAVAILABLE`, nothing ran).
+- **One setting for all windows** (`SharedFile`): the permissions and the password belong to the Windows user. Each
+  window looks at the files' write time before a request and every 2 s, and takes over what another window changed.
 - **Password** (`Password`, as `SessionPassword.cs`): DPAPI CurrentUser with fixed entropy in
   `%LOCALAPPDATA%\TBC-MCP\connection-password.dat`; an unreadable file fails closed; `unlock_session` hands out a
   grant (32 random bytes) sent with later requests; 5 wrong tries lock unlocking for a minute; setting, clearing or
   turning the connection off revokes every grant.
-- **Protocol.** ONE request per connection: a line of at most 1 MiB, within 30 s, strict UTF-8; one reply line, then
+- **Protocol.** ONE request per connection: a line of at most 1 MiB, within 30 s, strict UTF-8, brackets nested at
+  most 100 deep (`_too_deep`: deeper JSON would overflow the stack and end TBC); one reply line, then
   the connection is closed. Only methods with an `h_<name>` handler can be called. Errors carry a `TBC.*` code. A
-  ping without the key gets `{pong, authorized: false, session_number, port, password_required, note}`. A reply that
-  can't be written because the caller has gone is remembered (`finished_after_caller_left`, the last 5, in ping).
+  ping without the key gets `{pong, authorized: false, session_number, port, password_required, note}`. A request
+  that finished after its caller had gone is remembered (`finished_after_caller_left`, the last 5, in ping).
 - **Threading.** An accept thread plus one thread per connection read requests; each request is run on TBC's UI
   thread with `Dispatcher.Invoke` (synchronous: the connection thread waits). `run_command` is the exception: it is
   queued with `BeginInvoke` and answered at once with `{queued: true}`, because a command can open a modal panel.
@@ -141,9 +148,13 @@ Simple tools skip step 4: `list_points`, `create_layer` and the like call a brid
   Writing handlers run as one undo step
   (`transact()`); `execute_python` does too when `transaction=true`, and rolls back on an exception; with
   `rollback=true` (a query: `execute_python read_only=true`, saved read scripts) its transaction is never committed,
-  so nothing it changed is kept and no undo step is added.
+  so nothing it changed is kept and no undo step is added. What a transaction can't take back (`QUERY_REFUSES`: saving,
+  TBC commands, own commits, queued work) and the writing handlers (`QueryHandlers`) are refused in a query; that
+  catches mistakes, it is not a sandbox. The AI's own Python runs with a recursion limit (`PYTHON_RECURSION_LIMIT`),
+  because endless recursion would end TBC; nothing it raises, `sys.exit()` included, reaches TBC.
 - **Units.** TBC stores coordinates in meters; handlers convert to the project's display units unless asked for
-  meters.
+  meters. Not converted: the raw .NET properties of `get_entity`, the values of `set_properties` and anything in
+  `execute_python` are in meters.
 
 ## 5. Inside-TBC modules (`run_ipy`)
 
@@ -161,6 +172,8 @@ no TBC restart. Each module ends with a dispatch on `ACTION` and sets `result`.
 - **License** (`license.py`): `fingerprint` (first 16 hex characters of a SHA-256 over the key id and licensed
   features; the raw key never leaves TBC) and `profile`.
 - **Import/Export** (`import_export.py`): reads and sets the panes' state; the server presses the buttons.
+- **API lookup** (`api.py`): `search` and `type`, over the loaded Trimble.* assemblies (`search_sdk_docs` without the
+  Macros SDK).
 
 ## 6. The safety layer
 
@@ -169,24 +182,26 @@ All in `tbc_mcp_server.py` unless noted. New code that runs commands should go t
 | Guardrail | Where |
 |---|---|
 | License check before launching a command, without TBC's license popup | `check_license`, `command_ui.py` action `license` |
-| License popups only ever closed with X | `is_license_dialog`, `safe_dismiss`, `t_tbc_dialogs` (`force` needed otherwise) |
+| License popups only ever closed with X; any button but Cancel/Close/Abort/No refused whichever tool presses it (`tbc_dialogs` with `force` excepted) | `is_license_dialog`, `safe_dismiss`, `guard_press` (command_ui_click, command_ui_fill, ui_grid, tbc_dialogs) |
 | At least 2.5 s between command launches | `pace_command` (`TBC_MCP_COMMAND_GAP`) |
 | A panel must stop changing before it is filled | `t_command_ui_open` (field list stable for 1.2 s) |
-| Nothing happens while TBC computes; progress windows are never touched (a popup waiting for an answer is not "computing", even inside TBC's calculate loop) | `tbc_busy`, `wait_idle` (up to `TBC_MCP_IDLE_TIMEOUT`, 900 s) |
-| Popups backed out of safely: only Cancel/Close/No/Abort, else close with X; one pass | `safe_dismiss` |
+| Nothing happens while TBC computes; progress windows (known by their text or their window class) are never touched, and no button of one can be pressed (a popup waiting for an answer is not "computing", even inside TBC's calculate loop) | `tbc_busy`, `wait_idle` (up to `TBC_MCP_IDLE_TIMEOUT`, 900 s), `is_busy_dialog`, `guard_press` |
+| No command is started while a popup is open | `refuse_open_popups` (command_ui_open, run_command, delete_entities) |
+| Popups backed out of safely: Cancel, else Close, Abort or No, else close with X; one pass | `safe_dismiss`, `SAFE_BUTTONS` |
+| Presses and file names in standard Windows dialogs, which don't go through the bridge, obey the AI permission level, Pause and the password | `native_gate` |
 | No popup left open by a change: information popups with only OK that TBC opens while recalculating (listed, checked live: e.g. "Projection Definition" after the first grid point in a new project) are answered with OK; any other popup that holds a request is reported at once instead of after the 120 s timeout | `KNOWN_OK_POPUPS`, `call_bridge_watched` (create_points, create_linestring, set_properties, execute_python), `ui_after`, `safe_dismiss` |
 | TBC error reports logged and work stopped | `is_error_dialog`, `log_tbc_error` (`memory/tbc_errors.log` in the learned folder, outside the repo) |
 | Commands known to act at once, or open a browser, need `confirm=true` | `check_known_danger` (lessons containing `DANGER_WORDS`) |
 | Field-order rules | `guard_fill`, `FILL_ORDER_GUARDS` |
 | Deletion through TBC's Delete command; import records refused | `t_delete_entities` |
 | Imports need `confirm=true` | `t_import` |
-| Screenshots of TBC only | `view_covered_by_other_app` (5x5 sample of the view) |
+| Screenshots of TBC only | `view_covered_by_other_app` (5x5 sample of the view, and every window above TBC's; in TBC's own coordinates, also on scaled displays) |
 | Private data never shared | `projects.add_private` (bridge token, license fingerprint), `projects.check_private_text` (facts, practices, know-how) |
 | Server exits when TBC dies (every TBC it has seen) | `watch_tbc`, `tbc_pids` |
 | Only this user's MCP server can drive TBC: a random key per session, in the user's profile | bridge `BridgeServer`, `sessions.py` |
 | The user decides what the AI may do (Read only / Edit / Edit + Python, Pause), checked inside TBC | bridge `Permissions`, `bridge_intent` |
 | Optional password, 5 tries then a minute's lock | bridge `Password`, `t_session` |
-| Every failed call says whether it ran (outcome) and gets advice | `error_result`, `answers.py` |
+| Every failed call says whether it ran (outcome; unknown also when it stopped after an earlier step's change was carried out) and gets advice | `error_result`, `answers.py` |
 | Answers never flood the AI's context (48 KB, rest paged) | `answers.fit`, `t_report` |
 | Instructions fit Claude Code's 4,096-character limit (at most 3,900) | `INSTRUCTIONS`, `build_instructions`, test |
 
@@ -208,7 +223,7 @@ Two layers with the same layout:
 | `scripts/<name>.py` | Saved IronPython scripts with a JSON `tbc-script` header; old versions in `scripts/_archive/` (learned folder) | `tbc_script` |
 | `memory/lessons.jsonl` | One lesson per line `{id, ts, topic, tags, text, tbc_version}` | `tbc_memory` |
 | `commands/<key>.json` | Recorded panel layouts and notes per command; options of project-data dropdowns are never recorded | automatic, `tbc_memory command=` |
-| `memory/tbc_errors.log`, `memory/crash_log.md` | TBC error popups, crash notes (learned folder only) | - |
+| `memory/tbc_errors.log` | TBC error popups (learned folder only) | - |
 
 Reads merge both layers and the learned version wins: a skill or script of the same name, a command record of the
 same key, a lesson or preference of the same id. Learned lessons and preferences are numbered from
@@ -218,11 +233,14 @@ learned file. Saving over a built-in skill or script (`overwrite=true`) or appen
 learned copy (the built-in script's text is archived as version 1 there). A built-in script can't be retired.
 
 Rules: add, never delete; one release's knowledge is never overwritten by another's (`append_version_section`,
-script versions, lessons stamped with `tbc_version`); duplicates are not stored; writes are atomic. Lessons whose
+script versions, lessons stamped with `tbc_version`); duplicates are not stored; writes are atomic, under a lock file
+(a stale one is renamed aside and checked again before it is removed); a learned file that can't be read is never saved
+over (`prefs_problem`, `_command_problem`), the AI is told instead. Lessons whose
 topic is a command key surface when that command opens (`remembered_for_command`) and when code names it
 (`lessons_relevant_to`).
 
-**No job data in know-how.** Every writer calls `check_general`, which refuses absolute paths outside the program
+**No job data in know-how.** Every writer calls `check_general` (the panel recorder leaves project-data options out
+instead), which refuses absolute paths outside the program
 and system folders, network paths, user-profile paths and private values, the names of jobs in the shared projects
 folder (from each database's `project_name`, `source_root` and `folders`, and old JSON notes files), and
 `.vce`/`.job`/`.jxl` file names. `tests/test_knowledge_audit.py` applies the same rules to everything committed
@@ -237,8 +255,9 @@ checks it and the fixtures against their recorded SHA-256, and against the analy
 on the PC). In short:
 
 - **Where.** `<shared>` = `PROJECT_KNOWLEDGE_DIR`, else `Documents\Project Knowledge`, or an earlier folder used as it is (`Documents\Civil3DMcp-KnowledgeBase`); nothing renames or moves it. `projects\<slug>.db` is
-  one SQLite database per job; `projects\<slug>\` holds files the user puts there for the job; `practices.json` the
-  good practices. No tool keeps copies of a job's files.
+  one SQLite database per job; `projects\<slug>\User Knowledge\` holds the user's own documents for the job and
+  `projects\<slug>\Job Lessons\` its lessons (Markdown, `lesson_write`); `practices.json` the good practices.
+  No tool keeps copies of a job's files.
 - **Connections.** One per action (`opened`). Reads open the file read only (SQLite URI `mode=ro`): no schema, no
   journal switch, no JSON import. `link` and the note actions open it read-write: an existing database is switched
   to WAL if it isn't yet and gets the schema's `CREATE INDEX IF NOT EXISTS` lines (`ensure_indexes`). Autocommit with
@@ -254,7 +273,8 @@ on the PC). In short:
   `projects\*.db` (read-only connections), cached per file by size and modified time of the database and its WAL
   file, the whole list kept 60 s (`INDEX_TTL`; a write or a name not found looks again); old `<slug>.json` notes
   files without a database count too, and a database that can't be read is listed with `damaged`. The open `.vce` belongs to the job whose folder
-  contains it, compared case-insensitively on normalized absolute paths; the deepest folder wins.
+  contains it, compared case-insensitively on normalized absolute paths; the deepest folder wins. A folder belongs to one
+  job: `link` refuses one another job holds, naming that job.
 - **Creating and importing.** `link` creates a new job's database (runs `project-db.sql`, sets `schema_version`,
   `project_id` (12 random hex), `created`, `project_name`). The first writable open while `<slug>.json` exists
   imports it once (until then a read builds the notes in memory, `_from_json`) (`import_json_notes`, the same as the analyzer's): name, folders (`tool` civil3d), each note as a fact owned
@@ -302,14 +322,17 @@ The server logs to stderr; stdout carries only MCP messages.
   practices, the server over stdio), `tests/test_knowledge_split.py` (built-in and learned know-how, the job-data
   guard, nothing written into the repo), `tests/test_knowledge_audit.py`, `tests/test_server_fixes.py`,
   `tests/test_watchdog.py`. Run them before every commit. `test_knowledge_audit.py` and `test_knowledge_split.py`
-  call `git` (`ls-files`, `status`), so git must be on PATH; without it they stop with `FileNotFoundError`.
+  call `git` (`ls-files`, `status`): the one on PATH, else GitHub Desktop's or Git for Windows'; without any they
+  print a FAIL that says so.
   `test_server_fixes.py` and `test_project_knowledge.py` also start the real server over stdio against a fake
   bridge or none; nothing needs TBC.
 - **Live** (TBC open, bridge green): `cad_edit_tests.py`, `survey_cogo_tests.py`, `linework_tests.py`,
   `drafting_tests.py`, `home_tests.py`, `selection_tests.py`, plus `test_mcp_stdio.py` and `test_v2_e2e.py`. They
   work on throwaway objects and clean up. `tab_survey.py` opens every tool on a ribbon tab without applying
   anything, and `write_tab_skill.py` turns its output into a tab overview skill.
-- **Release:** pushing a `v*` tag runs `.github/workflows/release.yml`. It copies the paths in `release_files.txt`,
+- **Release:** pushing a `v*` tag runs `.github/workflows/release.yml`. It runs the five offline tests on Windows
+  first, and stops when one fails, when the tag isn't `v` + `SERVER_VERSION`, or when the macro's `BRIDGE_VERSION`
+  isn't the server's `BRIDGE_EXPECTED`. Then it copies the paths in `release_files.txt`,
   strips caches, logs and license files, zips them and creates (or updates) the GitHub release.
   `tools/make_release.ps1` builds the same zip locally, taking the version from `SERVER_VERSION`.
 
@@ -344,7 +367,8 @@ Fixed:
   `TBC_SDK_DOCS`, refreshes its cache and never caches an empty result; `reflect.ps1` lost a dead line;
   `tbc_help.py` lost its unused `html.parser` class.
 - **Docs:** `TBC_MCP_INFO` was described as moving the bridge's info file. It only tells the server where to look
-  (for tests with a stand-in bridge); the macro always writes to `%TEMP%`.
+  (for tests with a stand-in bridge); the macro never read it (bridge 0.2.0 always wrote to `%TEMP%`, 0.3.0 writes
+  session files instead).
 
 Added in 0.6.0, from Civil 3D MCP 3.x (checked live on TBC 2026.20.1 with the new bridge loaded beside the
 installed one, on its own port and folders: key, permission levels, pause, password, rolled-back queries; the ribbon
@@ -359,14 +383,24 @@ tab's controls built and clicked in code):
 - **Bridge 0.3.0:** session files and keys, AI Permissions and Pause, the optional password, one request per
   connection with size, time and UTF-8 limits, the TBC MCP ribbon tab, rolled-back queries, health in ping.
 
+Fixed in 0.6.2 (bridge 0.3.1), after a full audit; no new features:
+
+- **Server:** the outcome of a call that did several things (`answers.py`); which button backs out of a popup, progress
+  windows in any wording, the license guard on every way to press a button; duplicate IDs and TBC errors in
+  `create_points`; standard Windows dialogs under the user's permission level.
+- **Bridge:** requests, code and answers that could end TBC; settings shared by all windows; requests still queued when the
+  user turns the connection off; what a query may do; the rights on the macro folder.
+- **Know-how and job databases:** damaged files are never saved over; stale locks; corrections of facts; one folder, one
+  job; whole-name matches in `entity`.
+
 Still open (left as they are, with the reason):
 
 - `import_export.py` relies on a non-public field named `a`, which may change between TBC releases: needs a live
   TBC to find a stable replacement.
-- `command_ui.py` counts every visible WPF window as a popup, and some Infragistics paths (`_u_set`'s
+- `command_ui.py` counts every visible WPF window but TBC's data tip as a popup, and some Infragistics paths (`_u_set`'s
   `UltraGridAction` lookup, `editor_button`, `UltraTabStrip` tabs) are unverified: changing them without a live TBC
   could break popup handling that works today.
-- The bridge's `cmdData.Version` (0.1) differs from `BRIDGE_VERSION` (0.2.0): it is TBC's macro metadata, and
+- The bridge's `cmdData.Version` (0.1) differs from `BRIDGE_VERSION`: it is TBC's macro metadata, and
   changing it may affect how TBC registers the macro.
 - Not bugs: `layer_serial` creates a layer for a name that doesn't exist (documented: "Layer name (created if
   missing)"), and `jsonable` always expands Python dicts and lists returned by your own `execute_python` code.
@@ -397,7 +431,7 @@ the user's PC. The map of the whole suite is Project Analyzer's
   contract says, by whichever tool gets there first.
 - **Good practices are shared by all.** `<shared>\practices.json` is read by Project Analyzer, Civil 3D MCP and
   TBC MCP, and each adds and changes only its own entries; TBC's are `source: "tbc"` (`practices.py`). All current
-  practices are shown to the AI at session start.
+  practices come to the AI with `working_safely_in_tbc`.
 - **One shared folder, found the same way.** `knowledge.shared_dir()` uses the same rule as Civil 3D MCP and
   Project Analyzer (`PROJECT_KNOWLEDGE_DIR`, else `Documents\Project Knowledge` or an earlier folder name). TBC's
   learned know-how lives in its `tbc\` subfolder; it is TBC-specific and not read by the other tools.

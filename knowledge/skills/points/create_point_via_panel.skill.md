@@ -12,8 +12,9 @@ verified: "2026-10-13 - MCPUI2/MCPUI3 created with exact coordinates and feature
 
 ## When to use
 
-When points need a **feature code** (the API tool create_points cannot set codes) or TBC's normal point-creation
-behaviour. For plain points without codes, `create_points` is quicker.
+When points need something only the panel has (status, coordinate type, TBC's own checks). For points with a
+**feature code**, `create_points` with `feature_code` fills in this panel for you; for plain points without codes it
+is quicker still.
 
 ## Steps
 

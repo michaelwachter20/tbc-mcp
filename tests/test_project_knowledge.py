@@ -21,7 +21,7 @@ What it checks
       daily backup of a database it looks after alone, 3 kept
     - User Knowledge with long paths and unreadable files; search, read and file without the zstandard package
     - TBC MCP installed alone (an empty shared folder): every action answers
-    - knowledge files: lock files (a dead holder's taken over), concurrent lessons from threads and processes, a bad
+    - knowledge files: lock files (a dead holder's taken over, never another server's fresh one), concurrent lessons from threads and processes, a bad
       lessons.jsonl line, temp-file sweep, the last 3 versions of preferences and practices (<stem>.backups)
     - the once-per-job overview attached to the first result of a session
     - tbc_practices on practices.json: list, search, add, update, remove, ownership, unknown fields, file format
@@ -78,6 +78,15 @@ def raises(fn, text):
     except K.KnowledgeError as ex:
         return text.lower() in str(ex).lower()
     return False
+
+
+def attempt(fn):
+    """What fn() returns, or the exception it raised as a value, so a read that breaks fails its own check instead of
+    ending the run."""
+    try:
+        return fn()
+    except Exception as ex:
+        return ex
 
 
 def sha(path, text=False):
@@ -338,8 +347,39 @@ check(P.unlink("Phase Two", os.path.dirname(deep_vce))["folders"] == [], "unlink
 check(P.project_for_path(deep_vce)["name"] == "Elm Street Drainage", "after unlink the outer job matches again")
 check(raises(lambda: P.link("Phase Two", os.path.join(os.environ["LOCALAPPDATA"], "TBC-MCP"), None), "private"), "a per-user folder can't be linked")
 check(raises(lambda: P.add_note("x", None, os.path.join(work, "nowhere", "a.vce")), "action=link"), "an unknown folder asks to link")
+deeper = os.path.join(job, "Survey", "Phase 3")
+check(P.link("Phase Two", deeper, None)["action"] == "linked" and P.unlink("Phase Two", deeper)["action"] == "unlinked",
+      "a folder inside another job's folder can be linked")
+check(raises(lambda: P.link("Second Elm", job, None), "Elm Street Drainage") and not os.path.exists(os.path.join(projects_dir, "second-elm.db")),
+      "a new job can't take a folder another job holds, and isn't created")
+check(raises(lambda: P.link("Phase Two", os.path.join(job, "drawings") + "\\", None), "Civil 3D MCP"), "...nor can an existing one (any case)")
+mine = os.path.join(work, "jobs", "Shared Lot 4")
+P.link("First Holder", mine, None)
+check(raises(lambda: P.link("Phase Two", mine, None), 'action=unlink project="First Holder"') and P.project_for_path(
+      os.path.join(mine, "a.vce"))["name"] == "First Holder", "...and the message says how to unlink it there")
+P.unlink("First Holder", mine)
+check(P.link("Phase Two", mine, None)["action"] == "linked" and P.unlink("Phase Two", mine), "...after which it can be linked")
 nomatch = P.list_notes(None, os.path.join(work, "nowhere", "a.vce"))
 check(nomatch["project"] is None and "Elm Street Drainage" in [j["name"] for j in nomatch["known_projects"]], "list without a match lists the known jobs")
+
+# --- 4b. a correction whose text is already recorded -------------------------------------------------------------
+P.link("Correction Job", os.path.join(work, "jobs", "Corrections"), None)
+fixes = os.path.join(projects_dir, "correction-job.db")
+current = lambda: {f["id"]: f.get("supersedes") for f in P.list_notes("Correction Job", None)["facts"]}  # noqa: E731
+right = P.add_note("The datum is NAVD88", "Correction Job", None)["fact"]["id"]
+wrong = P.add_note("The datum is NGVD29", "Correction Job", None)["fact"]["id"]
+r = P.add_note("the datum is navd88", "Correction Job", None, supersedes=wrong)
+check(r["fact"]["id"] == right and r["fact"].get("supersedes") == wrong and current() == {right: wrong},
+      "add: a correction that TBC's own fact already states is recorded on it, and the wrong fact is no longer current")
+sql(fixes, "INSERT INTO facts(id, fact, tool, added) VALUES ('fact-20', 'Units are US feet', 'civil3d', '2026-10-26T00:00:00.000Z')")
+wrong2 = P.add_note("Units are metres", "Correction Job", None)["fact"]["id"]
+r = P.add_note("Units are US feet", "Correction Job", None, supersedes=wrong2)
+check(r["action"] == "added" and r["fact"].get("supersedes") == wrong2 and wrong2 not in current() and "fact-20" in current(),
+      "...or on a new fact when the same text is another tool's")
+check(raises(lambda: P.add_note("The datum is NAVD88", "Correction Job", None, supersedes=right), "nothing to correct"), "...a fact can't correct itself")
+r = P.add_note("The datum is NAVD88", "Correction Job", None, topics=["datum"], confidence="low")
+check(r["action"] == "unchanged" and "topics" in r.get("note", "") and "confidence" in r["note"] and "action=update" in r["note"],
+      "add: fields given for a fact that is already recorded aren't dropped silently")
 
 # --- 5. an old <slug>.json notes file is imported once ----------------------------------------------------------
 legacy_dir = os.path.join(work, "jobs", "Three Tools")
@@ -485,6 +525,35 @@ check([(h["path"], h.get("user_knowledge")) for h in s["documents"]] == [("<user
 s = P.search("classroom inlet", None, vce)
 check([h["path"] for h in s["documents"] if h.get("not_in_database")] == ["<user knowledge>\\" + os.path.join(
       "Building types", "School requirements.docx")], "search also reads documents the database doesn't have yet")
+s = P.search("storm", None, vce, limit=1)
+check([h for h in s["documents"] if h.get("not_in_database")] and [h for h in s["documents"] if h["file"]] and "raise limit" in s.get("user_knowledge_note", ""),
+      "search: many hits in the database don't hide the user's own unread documents, and it says when it stopped")
+scan_files, P.MAX_SCAN_FILES = P.MAX_SCAN_FILES, 2
+check("Only 2 documents" in P.search("storm", None, vce).get("user_knowledge_note", ""), "search: says when the folder has more documents than it looks at")
+P.MAX_SCAN_FILES = scan_files
+check("user_knowledge_note" not in P.search("storm", None, vce), "...and nothing when it looked at all of them")
+import office_text  # noqa: E402
+WX = W + (' xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"')
+para = lambda text: "<w:p><w:r><w:t>%s</w:t></w:r></w:p>" % text  # noqa: E731
+cell = lambda inner: "<w:tc>%s</w:tc>" % inner  # noqa: E731
+sdt = lambda inner: "<w:sdt><w:sdtPr/><w:sdtContent>%s</w:sdtContent></w:sdt>" % inner  # noqa: E731
+box = "<w:txbxContent>%s</w:txbxContent>" % para("In the box")
+controls = os.path.join(work, "controls.docx")
+office(controls, {"word/document.xml": "<w:document %s><w:body>%s</w:body></w:document>" % (WX, "".join((
+    para("Before"), sdt(para("In a control") + sdt(para("Nested control"))),
+    "<w:p><w:r><w:t>With a box</w:t><mc:AlternateContent><mc:Choice>%s</mc:Choice><mc:Fallback>%s</mc:Fallback></mc:AlternateContent></w:r></w:p>" % (box, box),
+    "<w:tbl><w:tr>%s%s</w:tr>%s</w:tbl>" % (cell(para("A")), sdt(cell(para("B"))), sdt("<w:tr>%s</w:tr>" % cell(
+        para("C") + "<w:tbl><w:tr>%s</w:tr></w:tbl>" % cell(para("Inner"))))))))})
+got = office_text.read(controls)
+check(got == "Before\nIn a control\nNested control\nWith a box\nIn the box\n| A | B |\n| C Inner |",
+      "a Word file's content controls are read; text boxes and tables inside a cell come once: %r" % got)
+with P.opened(P.project_for_path(vce)) as plan_db:
+    asked = []
+    plan_db.set_trace_callback(asked.append)
+    found = P._analyzer_docs(plan_db)
+    plan_db.set_trace_callback(None)
+    plan = " ".join(str(x[-1]) for x in plan_db.execute("EXPLAIN QUERY PLAN " + asked[0]))
+check(gpath.lower() in found and "SEARCH" in plan and "files_path" in plan, "the user-knowledge rows are found through the index on path: %s" % plan)
 o = P.overview(None, vce)
 u = o["user_knowledge"]
 check(u["documents"] == 6 and u["read_by_analyzer"] == 1 and gpath in u["names"] and "name it" in u["hint"],
@@ -698,6 +767,20 @@ plan = " ".join(str(x[-1]) for x in sql(elm, "EXPLAIN QUERY PLAN SELECT * FROM r
 plan += " " + " ".join(str(x[-1]) for x in sql(elm, "EXPLAIN QUERY PLAN SELECT * FROM intel_entities WHERE name = ? COLLATE NOCASE", ("x",)))
 check("refs_normalized_nocase" in plan and "intel_entities_name" in plan, "the NOCASE lookups use the schema's indexes")
 
+# A name inside a longer one isn't that entity
+sql(elm, "INSERT INTO intel_entities(id, type, name, aliases, files, mentions) VALUES ('doc:rfi 1', 'document', 'RFI 1', '[]', 1, 1)")
+for day, title in (("2026-08-01", "RFI 12 asked"), ("2026-08-02", "RFI 11 answered"), ("2026-08-03", "Reply to RFI 1, sent")):
+    sql(elm, "INSERT INTO intel_events(date, kind, title) VALUES (?, 'email', ?)", (day, title))
+sql(elm, "INSERT INTO intel_stories(id, title, refs, people) VALUES ('story-8', 'Inlets', '[\"RFI 12\"]', '[]'), ('story-9', 'Pipes', '[\"RFI 1\"]', '[]')")
+sql(elm, "INSERT INTO facts(id, fact, topics, tool, added) VALUES ('fact-80', 'A', '[\"doc:RFI 12\"]', 'civil3d', '2026-01-01'), "
+         "('fact-81', 'B', '[\"doc:RFI 1\"]', 'civil3d', '2026-01-02')")
+e = P.entity("rfi 1", None, vce, limit=1)
+check([x["title"] for x in e["events"]] == ["Reply to RFI 1, sent"] and [x["id"] for x in e["stories"]] == ["story-9"]
+      and [x["id"] for x in e["facts"]] == ["fact-81"], "entity: RFI 1 doesn't bring RFI 11 and RFI 12, also within the limit")
+for table, where in (("intel_entities", "id = 'doc:rfi 1'"), ("intel_events", "date LIKE '2026-08-0%'"), ("intel_stories", "id IN ('story-8', 'story-9')"),
+                     ("facts", "id IN ('fact-80', 'fact-81')")):
+    sql(elm, "DELETE FROM %s WHERE %s" % (table, where))
+
 # --- 11. opening: indexes added by a write, journal mode, read-only opens ----------------------------------------
 old = os.path.join(projects_dir, "old-index-job.db")
 shutil.copy(os.path.join(fixtures, "fixture.db"), old)
@@ -760,6 +843,9 @@ P.forget_jobs()
 listed = {j["name"]: j for j in P.list_notes(None, os.path.join(work, "nowhere", "a.vce"))["known_projects"]}
 check("damaged-job" in listed and "can't be read" in listed["damaged-job"].get("damaged", "")
       and "Elm Street Drainage" in listed, "the job list shows a damaged job with a note (it doesn't vanish)")
+check(raises(lambda: P.overview(None, os.path.join(work, "nowhere", "a.vce")), "damaged-job can't be read")
+      and raises(lambda: P.overview(None, os.path.join(work, "nowhere", "a.vce")), "action=link"),
+      "an open project in no known folder: the answer mentions the damaged job before suggesting a link")
 try:
     P.overview("damaged-job", None)
     message = ""
@@ -892,6 +978,26 @@ check(g["text"] == "" and "to read the stored text" in g.get("text_error", "") a
       "read without zstandard: what it can, and how to install it")
 check("text" not in f and "pip install zstandard" in f.get("text_error", "") and f["file"]["id"], "file without zstandard: the details")
 
+# Damaged content: the answer comes without that text
+broken = os.path.join(uk, "Standards", "broken.docx")
+with zipfile.ZipFile(broken, "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("word/document.xml", "<w:document>%s</w:document>" % "".join(chr(97 + i * 7 % 26) for i in range(5000)))
+with open(broken, "r+b") as f:
+    f.seek(30 + len("word/document.xml"))
+    f.write(b"\xff" * 40)
+check(isinstance(attempt(lambda: P.search("sump", None, vce)), dict) and raises(lambda: P.read_file("Standards/broken.docx", None, vce), "couldn't be read"),
+      "a damaged Word file: search goes on, read says it can't be read")
+os.remove(broken)
+stored = sql(elm, "SELECT id, codec, data FROM text_blocks")
+for codec in ("zlib", "zstd"):
+    sql(elm, "UPDATE text_blocks SET codec = ?, data = x'00ff00ff'", (codec,))
+    s, g, f = attempt(lambda: P.search("MH-3", None, vce)), attempt(lambda: P.read_file(gpath, None, vce)), attempt(
+        lambda: P.file_info("documents/specs.pdf", None, vce))
+    check(all(isinstance(x, dict) and "damaged" in x.get("text_error", "") for x in (s, g, f)) and s["documents"] and f["file"]["id"],
+          "a damaged stored text block (%s): search, read and file answer with everything else" % codec)
+for row in stored:
+    sql(elm, "UPDATE text_blocks SET codec = ?, data = ? WHERE id = ?", (row[1], row[2], row[0]))
+
 # --- 16. TBC MCP installed alone: an empty shared folder, no fixture, no other tool --------------------------------
 alone = os.path.join(work, "alone-shared")
 os.environ["PROJECT_KNOWLEDGE_DIR"] = alone
@@ -944,6 +1050,36 @@ with open(lock, "w") as f:
 check(raises(lambda: K.add_lesson("Waits for a live lock"), "stayed locked"), "a live lock is waited for, then a clear error")
 os.utime(lock, (time.time() - 120, time.time() - 120))
 check(K.add_lesson("A lock older than a minute is taken over")["id"], "a lock older than a minute is taken over")
+real_stale = K._stale
+with open(lock, "w") as f:
+    f.write(str(dead.pid))
+
+
+def stale_then_taken(path):
+    """K._stale, with another server taking the stale lock over right after it was judged stale."""
+    verdict = real_stale(path)
+    if verdict:
+        os.remove(path)
+        with open(path, "w") as other:
+            other.write(str(os.getpid()))
+    return verdict
+
+
+K._stale = stale_then_taken
+try:
+    check(raises(lambda: K.add_lesson("Two servers saw the same stale lock"), "stayed locked") and os.path.exists(lock),
+          "a stale lock another server took over meanwhile isn't deleted under it")
+finally:
+    K._stale = real_stale
+    if os.path.exists(lock):
+        os.remove(lock)
+with K.file_lock(K.MEMORY):
+    os.remove(lock)
+    with open(lock, "w") as f:
+        f.write("1")  # we held it for over a minute and another server took it over
+check(os.path.exists(lock), "...and at the end only our own lock is removed")
+if os.path.exists(lock):
+    os.remove(lock)
 import threading  # noqa: E402
 
 
@@ -1027,7 +1163,7 @@ def call(i, name, args):
 
 init = rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
 ins = init["instructions"]
-check(init["serverInfo"]["version"] == "0.6.1", "server version 0.6.1")
+check(init["serverInfo"]["version"] == "0.6.2", "server version 0.6.2")
 check(len(ins) <= 3900, "instructions fit under Claude Code's 4,096-character cut (%d)" % len(ins))
 check("REFERENCE ONLY" in ins and "which file is current" in ins,
       "instructions say the job database is for reference only and to ask for the current file")

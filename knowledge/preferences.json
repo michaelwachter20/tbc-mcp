@@ -20,9 +20,9 @@
  {
   "id": 6,
   "topic": "general",
-  "text": "When TBC crashes: record it in knowledge/memory/crash_log.md (time, what the MCP was doing, crash module) and work out whether the MCP caused it. If the cause can't be found and the same step does not crash again when retried, drop it - TBC is finicky. Only turn a crash into a lesson or skill note when it is reproducible and caused by the MCP. Always tell the user, wait for them to restart TBC, then carry on.",
+  "text": "Never record a TBC crash: not as a lesson, not in a skill, not in a log. TBC sometimes crashes for no reason. Always tell the user, wait for them to restart TBC and turn the AI connection on, then check the project and carry on. This MCP server closes with TBC, so the AI app has to start it again too.",
   "added": "2026-10-13T15:12:10",
-  "updated": "2026-10-13T15:17:10"
+  "updated": "2026-12-22T09:09:02"
  },
  {
   "id": 7,

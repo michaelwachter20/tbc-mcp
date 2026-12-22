@@ -14,6 +14,7 @@ verified: "2026-10-13 on TBC 44.0 (2026.10)"
 
 - **Units:** model coordinates are stored in **meters**. `bridge.factor(prj)` = meters -> display units
   (`prj.Units.Linear.Convert(1.0, LinearType.Display)`); 3.280833333 for US survey feet.
+  The same goes for the raw properties in `get_entity` and `set_properties`: lengths and heights are in meters.
 - **Point3D:** `X = easting`, `Y = northing`, `Z = elevation`. `Point3D(x, y)` makes a 2D point (Z undefined/NaN).
 - **Identity:** every object has a `SerialNumber` (UInt32). Look up with `prj.Concordance.Lookup(UInt32(serial))`
   or `bridge.lookup(prj, serial)`.
@@ -48,7 +49,8 @@ verified: "2026-10-13 on TBC 44.0 (2026.10)"
 ## Gotchas
 
 - The Macros SDK XML docs are v41 (TBC 2024); confirm members with `dir(obj)` or `obj.GetType().GetProperties()`.
-- `Point.FeatureCode` is read-only on the point; set codes through the Create Point panel (see create_point_via_panel).
+- `Point.FeatureCode` is read-only on the point; set codes through the Create Point panel: `create_points`
+  with `feature_code` does that for you (see create_point_via_panel).
 
 ## Working rules
 

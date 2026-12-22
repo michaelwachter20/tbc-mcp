@@ -2,7 +2,8 @@
 """
 Tests the MCP server's TBC watchdog without TBC: a dummy process plays the role of TBC.
   1. stale info file (dead pid) -> tool call reports 'TBC is not running' and the file is removed
-  2. server exits on its own shortly after the 'TBC' process is killed
+  2. server exits on its own shortly after the 'TBC' process is killed (bridge 0.2.0's info file)
+  3. the same with bridge 0.3.x session files: two 'TBC' windows, the server stays until the last one is gone
 Usage: python test_watchdog.py
 
 Needs TBC
@@ -11,12 +12,13 @@ Needs TBC
 
 How to run
     py -3.12 tests\\test_watchdog.py
-    Takes about 10 seconds.
+    Takes about 25 seconds.
 
 What it creates and cleans up
-    A private bridge info file %TEMP%\\tbc_mcp_watchdog_test.json (the server is pointed at it through
-    TBC_MCP_INFO, so a real bridge's info file is never touched) and two server processes. The checks expect
-    the server to delete the info file itself; the servers are killed at the end if still running.
+    A temporary folder (removed at the end) with a bridge info file, session files and empty knowledge folders; the
+    server is pointed at it through environment variables, so a real bridge's files and the user's knowledge are never
+    touched. Three server processes. The checks expect the server to delete the info file itself; the servers are
+    killed at the end if still running.
 
 What it writes
     Console only: one PASS/FAIL line per check and the server's last stderr line.
@@ -24,13 +26,20 @@ What it writes
 Pass / fail
     Exit code 0 when every check passed, 1 otherwise.
 """
-import json, os, subprocess, sys, tempfile, time
+import json, os, shutil, subprocess, sys, tempfile, time
 
 here = os.path.dirname(os.path.abspath(__file__))
 server = os.path.join(here, "..", "mcp_server", "tbc_mcp_server.py")
-# a test-only info file, so the real %TEMP%\tbc_mcp_bridge.json is never read or deleted
-info = os.path.join(tempfile.gettempdir(), "tbc_mcp_watchdog_test.json")
-env = dict(os.environ, TBC_MCP_INFO=info, TBC_MCP_SESSIONS_DIR=os.path.join(tempfile.gettempdir(), "tbc_mcp_watchdog_no_sessions"))
+# test-only files, so the real %TEMP%\tbc_mcp_bridge.json, session files and shared folder are never read or changed
+work = tempfile.mkdtemp(prefix="tbc_mcp_watchdog_")
+info = os.path.join(work, "bridge.json")
+sessions = os.path.join(work, "sessions")
+os.makedirs(sessions)
+env = dict(os.environ, TBC_MCP_INFO=info, TBC_MCP_SESSIONS_DIR=sessions, TBC_MCP_USER_DIR=os.path.join(work, "user"),
+           TBC_MCP_KNOWLEDGE_DIR=os.path.join(work, "know"), PROJECT_KNOWLEDGE_DIR=os.path.join(work, "shared"),
+           TBC_MCP_EXIT_WITH_TBC="1")
+for name in ("TBC_MCP_PORT", "TBC_MCP_TOKEN"):
+    env.pop(name, None)  # a manual connection has no watchdog
 ok = True
 
 
@@ -91,7 +100,29 @@ while p.poll() is None and time.time() - t0 < 10:
     time.sleep(0.2)
 check(p.poll() is not None, "server exited %.1fs after 'TBC' was killed" % (time.time() - t0))
 check(not os.path.exists(info), "info file cleaned up after crash")
-print("stderr:", p.stderr.read().strip().splitlines()[-1:])
 if p.poll() is None:
     p.kill()
+print("stderr:", p.stderr.read().strip().splitlines()[-1:])
+
+# --- 3. session files ---------------------------------------------------------------
+# Two live "TBC" windows with session files as bridge 0.3.x writes them: closing one must not end the server, closing
+# the last one must.
+tbcs = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) for _ in range(2)]
+for i, t in enumerate(tbcs):
+    with open(os.path.join(sessions, "%d.json" % t.pid), "w") as f:
+        json.dump({"protocol": 1, "sessionNumber": i + 1, "host": "127.0.0.1", "port": 47821 + i, "processId": t.pid,
+                   "key": "ab" * 32, "bridgeVersion": "0.3.1"}, f)
+p = start_server()
+time.sleep(5)
+tbcs[0].kill()
+time.sleep(5)
+check(p.poll() is None, "with session files: closing one of two TBC windows doesn't end the server")
+tbcs[1].kill()
+t0 = time.time()
+while p.poll() is None and time.time() - t0 < 10:
+    time.sleep(0.2)
+check(p.poll() is not None, "...closing the last one does (%.1fs)" % (time.time() - t0))
+if p.poll() is None:
+    p.kill()
+shutil.rmtree(work, ignore_errors=True)
 sys.exit(0 if ok else 1)

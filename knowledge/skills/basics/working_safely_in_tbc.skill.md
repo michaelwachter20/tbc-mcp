@@ -23,8 +23,11 @@ verified: "2026-10-13, compiled from live sessions with the user on TBC 2026.10"
 5. **Online tools only when asked**: Send to RTX-PP, Processing Services and Internet Download (CORS/orbit data)
    go online or open a browser; run them only when the user asks.
 6. **Don't record TBC crashes** as lessons or in skills. TBC sometimes crashes for no reason: tell the user, wait for
-   them to restart it, and carry on.
-7. When the user states a new lasting preference, record it with `tbc_preferences action=add`.
+   them to restart it, and carry on. This MCP server closes with TBC, so its tools are gone until the AI app starts it
+   again (restart the AI app; in Claude Code in a terminal, `/mcp` > `tbc` > Reconnect). Then check the project: what
+   wasn't saved is lost.
+7. When the user states a new lasting preference, ask whether to keep it, then record it with
+   `tbc_preferences action=add`.
 8. **The job database is for reference only.** Values for an edit or import come from the current source file
    the user names, never from `tbc_project_notes`; with none named, ask which file is current (see below).
 
@@ -39,13 +42,17 @@ verified: "2026-10-13, compiled from live sessions with the user on TBC 2026.10"
   - Read only: read tools and `execute_python read_only=true` (a query: always rolled back).
   - Edit: also the dedicated tools and TBC's own commands (command_ui_*, run_command, create_points ...).
   - Edit + Python: also `execute_python` that changes the project and saved write scripts.
+  - The level, Pause and the password also apply to presses and file names in standard Windows dialogs.
 - **Password**: on `TBC.PASSWORD_REQUIRED` ask the user for the password and call `tbc_session action=unlock` once.
   Never store or repeat it anywhere.
 - When TBC isn't reachable (`TBC.NOT_RUNNING`), ask the user to turn the AI connection on; don't keep retrying.
 - A failed call says whether it ran (`outcome`): `not_started` = nothing changed; `failed` = TBC reported an error
-  (an API change was rolled back, a panel's Apply may have done part of its work); `unknown` = no answer came back:
-  check the project with the read tools before anything else, never just resend.
+  (an API change was rolled back, a panel's Apply may have done part of its work); `unknown` = no answer came back, or
+  the call stopped at a later step after an earlier change was carried out: check the project with the read tools
+  before anything else, never just resend.
 - Look things up with `execute_python read_only=true` (nothing is kept) rather than code that could change the project.
+  When `execute_python` isn't among the tools, it was turned off on this computer (`TBC_MCP_ALLOW_PYTHON=0`): saving
+  scripts is refused too, scripts already saved still run.
 - An answer over about 48 KB comes back cut (`truncated`, `cut_lists`): read the rest with `tbc_report`, or ask for
   less (a limit, a filter, one object).
 - `bridge_status` shows the session, what the AI may do and a `version_warning` when the macro in TBC and this MCP
@@ -86,11 +93,14 @@ verified: "2026-10-13, compiled from live sessions with the user on TBC 2026.10"
 | License check before opening; unlicensed commands refused (no license popups) | run_command, command_ui_open |
 | Commands recorded as acting immediately / opening the browser need `confirm=true` (ask the user first) | run_command, command_ui_open |
 | 2.5 s minimum gap between command launches; panels must stop changing before they are filled | run_command, command_ui_open |
-| Wait until TBC is idle (no Compute Project window, not recalculating) before every command action and after every button press | all command_ui_* tools, tbc_wait_idle |
-| Popups: only Cancel/Close/No are pressed, otherwise closed with X; license popups always X; progress windows never touched; one pass only | tbc_dialogs action=dismiss, safe_dismiss |
+| Wait until TBC is idle (no Compute Project window, not recalculating) before every command action and after every button press | command_ui_* tools, ui_grid set/click, tbc_wait_idle |
+| No command is started while a popup is open: deal with the popup first | run_command, command_ui_open, delete_entities |
+| Popups: Cancel is pressed, else Close, Abort or No, otherwise closed with X; license popups always X; progress windows never touched; one pass only | tbc_dialogs action=dismiss, safe_dismiss |
+| No button of a progress window can be pressed, and on a license popup only Cancel/Close/Abort/No | command_ui_click, command_ui_fill, ui_grid, tbc_dialogs |
 | Exception: a few information popups with only an OK button, checked to save nothing (e.g. "Projection Definition" after the first grid point in a new project), are answered with OK so no change leaves TBC blocked; the result lists them in `popups_answered`. Any other popup that appears while a change runs is reported at once: read it with tbc_dialogs and answer it or ask the user | create_points, create_linestring, set_properties, execute_python, every button press |
 | WPF popups (e.g. "Feature Library Missing") are detected like normal dialogs | command_ui_*, tbc_dialogs |
 | TBC error-report popups (buttons << / OK) are logged to `memory\tbc_errors.log` in the learned know-how folder and work stops | after every button press |
+| Points: an ID that exists or is given twice in the call is refused; with feature codes it stops at a TBC error report or a license popup and says how far it got (`stopped`) | create_points |
 | Grid checkboxes / radio buttons are clicked like a user (setting them in code leaves TBC out of sync) | command_ui_fill, ui_grid |
 | Deletion goes through TBC's own Delete command (also for layers) | delete_entities |
 | Every job-database answer carries `reference_only` (the snapshot's date and the rule above); imports from the suite's shared knowledge folder are refused, and a scan shows each file's saved date | tbc_project_notes, tbc_import |
@@ -100,7 +110,11 @@ verified: "2026-10-13, compiled from live sessions with the user on TBC 2026.10"
 - **Create geometry with verified tools** (create_points, create_linestring) or TBC's own commands, not by adding
   raw CAD entity types through the API.
 - **Delete with `delete_entities`** (TBC's Delete command), never by removing objects from containers in code.
-- **Picker fields:** strings are typed as text (a point ID like `4700486` is not an object serial). Linking an object
+- **Units:** the tools take and give the project's display units (`project_info`), but raw object properties
+  (`get_entity`'s property list, `set_properties`) and `execute_python` are in **meters**: convert first.
+- **Undo:** a change through a dedicated tool is one undo step in TBC; each press in a command panel is its own
+  (`create_points` with feature codes: one per point).
+- **Picker fields:** strings are typed as text (a point ID like `10500` is not an object serial). Linking an object
   directly needs an integer serial that exists (WinForms and WPF pickers). Multi-select boxes ("Selected: N") take
   a list of serials. Coordinate boxes take point IDs (typed as real keystrokes). See linework_tools_usage.
 - **Field order matters** in some panels: pick the object a panel works on before typing coordinates for it
@@ -109,8 +123,8 @@ verified: "2026-10-13, compiled from live sessions with the user on TBC 2026.10"
   user to pick rather than forcing it.
 - **Never press buttons on license popups** except to back out; licensing is the user's business.
 - **Read popups before closing them**, and if TBC shows an error report, stop and tell the user.
-- **Screenshots only of TBC.** `tbc_view screenshot` refuses when another application covers the view (it would
-  capture that application's content). Never describe or keep an image that shows something other than TBC.
+- **Screenshots only of TBC.** `tbc_view screenshot` refuses when another application covers any part of the view (it
+  would capture that application's content). Never describe or keep an image that shows something other than TBC.
 - Explode works on blocks only; Rotate's positive angle is clockwise; Change Elevation on a linestring stores a
   vertical element. See the cad_*, survey_* and linework skills for per-command details.
 - Run the MCP server and helper scripts with **Python 3.12** (`py -3.12`); Python 3.15 failed inside html.parser.
@@ -131,8 +145,9 @@ verified: "2026-10-13, compiled from live sessions with the user on TBC 2026.10"
 
 ## Licenses differ between users
 
-- Each user's TBC license/subscription is different. Every time the MCP server starts it builds a **license profile**
-  (licensed features + expiry, which commands are available, ~0.5 s) in `%LOCALAPPDATA%\TBC-MCP\license\<hash>.json`
+- Each user's TBC license/subscription is different. The first time it's needed in each server run, a
+  **license profile** is built (licensed features + expiry, which commands are available, ~0.5 s) in
+  `%LOCALAPPDATA%\TBC-MCP\license\<hash>.json`
   on that machine only. It is private, per-user data: never copy it into the knowledge base, skills or lessons.
   `tbc_license action=summary` shows it; `bridge_status` reports it.
 - Every command is still checked live before it runs; unlicensed ones are refused without opening TBC's license popup.

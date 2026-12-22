@@ -225,14 +225,21 @@ def _zstd_decompress(data):
 
 
 def decompress(codec, data):
-    """A text block's bytes by its codec: 'zstd', 'zlib' or 'none'."""
-    if codec == "zstd":
-        return _zstd_decompress(bytes(data))
-    if codec == "zlib":
-        import zlib
-        return zlib.decompress(data)
-    if codec == "none":
-        return bytes(data)
+    """A text block's bytes by its codec: 'zstd', 'zlib' or 'none'. KnowledgeError when the block is damaged or its
+    codec isn't known here, so the caller still answers with everything else."""
+    try:
+        if codec == "zstd":
+            return _zstd_decompress(bytes(data))
+        if codec == "zlib":
+            import zlib
+            return zlib.decompress(data)
+        if codec == "none":
+            return bytes(data)
+    except KnowledgeError:
+        raise
+    except Exception as ex:  # zlib.error, zstandard.ZstdError
+        raise KnowledgeError("Part of the job's stored text is damaged and can't be read (%s). Open the file itself; Project "
+                             "Analyzer stores the text again when it analyses the job again." % ex)
     raise KnowledgeError("Unknown text codec %r in the project database (update TBC MCP)." % codec)
 
 
@@ -871,10 +878,13 @@ def resolve(name, active_path):
         return job
     job = project_for_path(active_path)
     if not job:
+        damaged = ["%s %s" % (j["name"], j["damaged"]) for j in job_index() if j.get("damaged")]
         raise KnowledgeError(
             "The open TBC project%s isn't in a known project folder. Ask the user which job it is, then use "
-            "action=link (project, optional folder; default: the open project's folder)."
-            % (" (%s)" % os.path.basename(active_path) if active_path else ""))
+            "action=link (project, optional folder; default: the open project's folder).%s"
+            % (" (%s)" % os.path.basename(active_path) if active_path else "",
+               " It may belong to a job whose database is damaged, so tell the user this before linking it to another "
+               "job: %s." % "; ".join(damaged[:3]) if damaged else ""))
     return job
 
 
@@ -1043,7 +1053,9 @@ def add_note(note, name, active_path, topics=None, date=None, key=None, confiden
     """action=add: a new fact owned by TBC (tool 'tbc', id fact-N taken in the same BEGIN IMMEDIATE transaction).
 
     The same text (any case) among the current facts is not added again: when it is TBC's own fact, this source is
-    added to it; another tool's fact is left as it is. supersedes: the id of a fact this one corrects (any tool's).
+    added to it; another tool's fact is left as it is. supersedes: the id of a fact this one corrects (any tool's);
+    it is recorded on TBC's own fact with that text when there is one, else on a new fact, so a correction is never
+    lost. Topics, date, key and confidence given for a fact that is already recorded aren't changed (a note says so).
     source: 'tbc' (seen in the open TBC project, the default when one is open) or 'user' (said by the user).
     """
     text = _clean_fact(note)
@@ -1054,21 +1066,17 @@ def add_note(note, name, active_path, topics=None, date=None, key=None, confiden
     src = _source(active_path, source)
     with opened(job, write=True) as db:
         with _write(db):
-            for row in db.execute("SELECT f.* FROM facts f WHERE " + _CURRENT).fetchall():
-                if row["fact"].strip().lower() != text.lower():
-                    continue
-                if row["tool"] != TOOL:
-                    return {"success": True, "action": "unchanged", "project": job["name"], "fact": _fact(row),
-                            "note": "%s already records this; nothing added." % TOOL_LABELS.get(row["tool"], row["tool"])}
-                sources = _loads(row["sources"], [])
-                if src in sources:
-                    return {"success": True, "action": "unchanged", "project": job["name"], "fact": _fact(row)}
-                db.execute("UPDATE facts SET sources = ?, updated = ? WHERE id = ?",
-                           (json.dumps(sources + [src], ensure_ascii=False), _now(), row["id"]))
-                fact = _fact(db.execute("SELECT * FROM facts WHERE id = ?", (row["id"],)).fetchone())
-                return {"success": True, "action": "source added", "project": job["name"], "fact": fact}
             if supersedes and not db.execute("SELECT 1 FROM facts WHERE id = ?", (supersedes,)).fetchone():
                 raise KnowledgeError("No fact %r to supersede in project %r." % (supersedes, job["name"]))
+            same = [row for row in db.execute("SELECT f.* FROM facts f WHERE " + _CURRENT).fetchall()
+                    if row["fact"].strip().lower() == text.lower()]
+            if supersedes:
+                if any(row["id"] == supersedes for row in same):
+                    raise KnowledgeError("%s already says exactly this, so there is nothing to correct." % supersedes)
+                # only TBC's own fact can take the correction, and only one that doesn't correct another fact already
+                same = [row for row in same if row["tool"] == TOOL and row["supersedes"] in (None, "", supersedes)]
+            if same:
+                return _already_recorded(db, job, same[0], src, fields, supersedes)
             fact_id = next_id(db, "facts", "fact")
             db.execute("INSERT INTO facts(id, fact, topics, date, confidence, key, supersedes, sources, tool, added) "
                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1078,6 +1086,34 @@ def add_note(note, name, active_path, topics=None, date=None, key=None, confiden
             fact = _fact(db.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone())
     return _with_hints({"success": True, "action": "added", "project": job["name"], "fact": fact,
                         "database": job["db"]}, text)
+
+
+def _already_recorded(db, job, row, src, fields, supersedes):
+    """add_note() for a text that is already a current fact (`row`), inside the write transaction: TBC's own fact gets
+    the source and the correction (supersedes) it doesn't have yet; another tool's is left as it is."""
+    r = {"success": True, "action": "unchanged", "project": job["name"]}
+    if row["tool"] != TOOL:
+        r["note"] = "%s already records this; nothing added." % TOOL_LABELS.get(row["tool"], row["tool"])
+    else:
+        sources = _loads(row["sources"], [])
+        changes = {}
+        if src not in sources:
+            changes["sources"] = json.dumps(sources + [src], ensure_ascii=False)
+            r["action"] = "source added"
+        if supersedes and row["supersedes"] != supersedes:
+            changes["supersedes"] = supersedes
+            r["action"] = "correction recorded"
+        if changes:
+            changes["updated"] = _now()
+            db.execute("UPDATE facts SET %s WHERE id = ?" % ", ".join("%s = ?" % k for k in changes),
+                       list(changes.values()) + [row["id"]])
+            row = db.execute("SELECT * FROM facts WHERE id = ?", (row["id"],)).fetchone()
+        ignored = [k for k, v in fields.items() if v != (_loads(row["topics"], []) if k == "topics" else row[k])]
+        if ignored:
+            r["note"] = ("This fact was already recorded, so the %s given now weren't applied: use action=update id=%s to "
+                         "change them." % (", ".join(ignored), row["id"]))
+    r["fact"] = _fact(row)
+    return r
 
 
 def _own_fact(db, job, fact_id):
@@ -1140,11 +1176,30 @@ def _folders(db):
     return out
 
 
+def _held_by_another(job, folder):
+    """Why `folder` can't be linked to `job`: the message naming the other job that has this very folder and how to
+    free it, or None when no other job has it."""
+    for other in job_index():
+        if _key(other["db"]) == _key(job["db"]) or not any(_key(r) == _key(folder) for r in other["roots"]):
+            continue
+        tools = [tool for f, tool in other["folders"] if _key(f) == _key(folder)] or ["project-analyzer"]
+        if TOOL in tools:
+            how = "unlink it there first: action=unlink project=\"%s\" folder=\"%s\"" % (other["name"], folder)
+        else:
+            label = TOOL_LABELS.get(tools[0], tools[0])
+            how = "it was added there by %s, so it has to be taken out with %s" % (label, label)
+        return ("%s already belongs to the project %r, and a folder can belong to only one job. Ask the user which job it "
+                "is: for %r use project=\"%s\"; to move the folder to %r, %s."
+                % (folder, other["name"], other["name"], other["name"], job["name"], how))
+    return None
+
+
 @_busy_retry
 def link(name, folder, active_path):
     """action=link: create a job's database (or open the existing one) and add a folder to it with tool 'tbc'
     (default: the open .vce's folder). A folder already linked by any tool, or the analysed folder, changes
-    nothing; private per-user folders are refused."""
+    nothing; private per-user folders are refused, and so is a folder another job holds: a project in it would
+    belong to two jobs. A folder inside or above another job's folder is fine (the deepest one wins)."""
     target = folder or (os.path.dirname(active_path) if active_path and os.path.isabs(active_path) else None)
     if not target:
         raise KnowledgeError("No folder given and the open TBC project's folder isn't known (save the project first).")
@@ -1153,15 +1208,21 @@ def link(name, folder, active_path):
     check_private_folder(target)
     check_private_text(name)
     normalized = normalize_folder(target)
+    forget_jobs()  # another tool may have linked the folder since the last look
     job = find_project(name)
     created = job is None
     if created:
         path = db_path(name)
         job = {"name": one_line(name), "slug": slug(name), "db": path, "json": None}
+    taken = _held_by_another(job, normalized)
+    if created and taken:
+        raise KnowledgeError(taken)
     with opened(job, write=True, create=created) as db:
         known = [f["path"] for f in _folders(db)]
         if any(_key(f) == _key(normalized) for f in known):
             action = "unchanged"  # already linked (by TBC or another tool): nothing to write
+        elif taken:
+            raise KnowledgeError(taken)
         else:
             with _write(db):
                 db.execute("INSERT INTO folders(path, tool, added) VALUES (?, ?, ?)", (normalized, TOOL, _now()))
@@ -1370,7 +1431,9 @@ def _snippet(body, words):
 def search(query, name, active_path, limit=20):
     """action=search: the job's documents through the full-text index (best parts first, with a snippet around
     the first match), plus the current facts containing every word (LIKE on fact and topics). The parts and their
-    files are read in one query each. Without the zstandard package the hits come without snippets, with a note."""
+    files are read in one query each. Without the zstandard package the hits come without snippets, with a note.
+    The job's lessons, the User Knowledge documents the database doesn't have and the database each give up to
+    `limit` hits, in that order, so a common word in the job's documents doesn't hide the user's own."""
     q = fts_query(query)
     if not q:
         raise KnowledgeError("query is required: words or codes to find, e.g. 'culvert MH-3' or '12+50'.")
@@ -1404,11 +1467,13 @@ def search(query, name, active_path, limit=20):
             if f and f["path"].startswith(USER_PREFIX):
                 hit["user_knowledge"] = True
             hits.append(hit)
-        hits += _search_unread(job, db, words, max(int(limit) - len(hits), 0))
+        unread_hits, note = _search_unread(job, db, words, int(limit))
+        if note:
+            r["user_knowledge_note"] = note
         lesson_hits = _search_lessons(job, words, int(limit))
         where = " AND ".join(["(f.fact LIKE ? OR f.topics LIKE ?)"] * len(words))
         args = [a for w in words for a in ("%" + w + "%",) * 2]
-        r.update({"query": query, "documents": lesson_hits + hits, "facts": _facts(db, where, args, limit=int(limit))})
+        r.update({"query": query, "documents": lesson_hits + unread_hits + hits, "facts": _facts(db, where, args, limit=int(limit))})
         r["hint"] = ("Open a document with action=file (file=<id or path>); one marked user_knowledge (the user's own "
                      "guidelines and requirements) also with action=read (file=<its path without '<user knowledge>\\'>); "
                      "one marked job_lesson (this job's own lesson) with action=lesson_read (file=<its name>). "
@@ -1498,6 +1563,19 @@ def file_info(ref, name, active_path, max_chars=FILE_TEXT_CHARS):
     return r
 
 
+def _names(text, name):
+    """1 when `text` has `name` (any case) as a whole: "RFI 1" isn't in "RFI 12", nor "MH-3" in "MH-3A". Used in SQL
+    (entity), so a LIMIT counts real matches only."""
+    low, name = str(text or "").lower(), name.lower()
+    at = low.find(name)
+    while at >= 0:
+        around = low[max(at - 1, 0):at] + name[:1], name[-1:] + low[at + len(name):at + len(name) + 1]
+        if not any(len(pair) == 2 and pair.isalnum() for pair in around):
+            return 1
+        at = low.find(name, at + 1)
+    return 0
+
+
 @_busy_retry
 def entity(ref, name, active_path, limit=50):
     """action=entity: a person, organization, place, structure, station, sheet or document number from Project
@@ -1519,18 +1597,19 @@ def entity(ref, name, active_path, limit=50):
             r["hint"] = "No entity with that exact name or alias. Try one of 'similar', or action=search."
             return r
         names = [e["name"]] + [str(a) for a in _loads(e["aliases"], []) if str(a).strip()]
+        db.create_function("names", 2, _names, deterministic=True)
         files = db.execute("SELECT f.id, f.path, f.doc_date, ef.count FROM intel_entity_files ef JOIN files f ON "
                            "f.id = ef.file_id WHERE ef.entity_id = ? ORDER BY ef.count DESC, f.path LIMIT ?",
                            (e["id"], int(limit))).fetchall()
         # its events: those of the files it appears in, and those whose title names it
         cond = " OR ".join(["e.file_id IN (SELECT file_id FROM intel_entity_files WHERE entity_id = ?)"]
-                           + ["instr(lower(e.title), ?) > 0"] * len(names))
+                           + ["names(e.title, ?)"] * len(names))
         events = db.execute("SELECT e.date, e.kind, e.title, g.path FROM intel_events e LEFT JOIN files g ON "
                             "g.id = e.file_id WHERE %s ORDER BY e.date LIMIT ?" % cond,
-                            [e["id"]] + [n.lower() for n in names] + [int(limit)]).fetchall()
-        scond = " OR ".join(["title LIKE ? OR subject LIKE ? OR refs LIKE ? OR people LIKE ?"] * len(names))
+                            [e["id"]] + names + [int(limit)]).fetchall()
+        scond = " OR ".join(["names(title, ?) OR names(subject, ?) OR names(refs, ?) OR names(people, ?)"] * len(names))
         found = db.execute("SELECT * FROM intel_stories WHERE %s ORDER BY first_date LIMIT 20" % scond,
-                           [x for n in names for x in ("%" + n + "%",) * 4]).fetchall()
+                           [x for n in names for x in (n,) * 4]).fetchall()
         steps = collections.defaultdict(list)
         if found:
             for st in db.execute("SELECT * FROM intel_story_steps WHERE story_id IN (%s) ORDER BY story_id, position"
@@ -1540,14 +1619,14 @@ def entity(ref, name, active_path, limit=50):
         stories = [{"id": s["id"], "title": s["title"], "first_date": s["first_date"], "last_date": s["last_date"],
                     "people": _loads(s["people"], []), "amounts": _loads(s["amounts"], []), "steps": steps.get(s["id"], [])}
                    for s in found]
-        fcond = " OR ".join(["f.topics LIKE ?"] * len(names))
+        fcond = " OR ".join(["names(f.topics, ?)"] * len(names))
         r.update({"found": True, "entity": {"name": e["name"], "type": e["type"], "aliases": _loads(e["aliases"], []),
                                             "files": e["files"], "mentions": e["mentions"], "first_date": e["first_date"],
                                             "last_date": e["last_date"], "related": _loads(e["related"], [])},
                   "files": [{"file": f["id"], "path": f["path"], "date": f["doc_date"], "mentions": f["count"]} for f in files],
                   "events": [{"date": x["date"], "kind": x["kind"], "title": x["title"], "path": x["path"]} for x in events],
                   "stories": stories,
-                  "facts": _facts(db, "(%s)" % fcond, ["%" + n + "%" for n in names], limit=limit)})
+                  "facts": _facts(db, "(%s)" % fcond, names, limit=limit)})
     return r
 
 
@@ -2017,8 +2096,9 @@ def _epoch(text):
 
 def _analyzer_docs(db):
     """{lower-case path relative to User Knowledge: files row} of the user-knowledge documents in the database."""
+    # a range on path (']' is the character after '\\'), which the index on files(path) answers
     rows = db.execute("SELECT id, path, size, mtime, status, duplicate_of, chars FROM files WHERE depth = 0 AND "
-                      "substr(path, 1, ?) = ?", (len(USER_PREFIX), USER_PREFIX)).fetchall()
+                      "path >= ? AND path < ?", (USER_PREFIX, USER_PREFIX[:-1] + "]")).fetchall()
     return {r["path"][len(USER_PREFIX):].lower(): r for r in rows}
 
 
@@ -2211,15 +2291,22 @@ def _cached_text(full):
 
 
 def _search_unread(job, db, words, limit):
-    """Hits in User Knowledge documents the database doesn't have (or has an older version of) that TBC can read."""
+    """(hits, note): hits in User Knowledge documents the database doesn't have (or has an older version of) that TBC
+    can read, at most `limit`, and what to say when not every document was searched (else None)."""
     d = _ensure_files_dir(job)
-    files, _ = list_files(d, limit=MAX_SCAN_FILES)
+    files, truncated = list_files(d, limit=MAX_SCAN_FILES)
     docs, hits = _analyzer_docs(db), []
+    note = ("Only %d documents of the User Knowledge folder were looked at, so one that isn't in the results may still "
+            "have the words. Project Analyzer reads them all into the job's database (python analyze.py knowledge "
+            "--project \"%s\")." % (len(files), job["name"])) if truncated else None
     for f in files:
         full = os.path.join(d, f["path"])
-        if len(hits) >= limit or f["size"] > MAX_SCAN_BYTES or _fresh(docs.get(f["path"].lower()), full) \
-                or not _readable_here(full):
+        if f["size"] > MAX_SCAN_BYTES or _fresh(docs.get(f["path"].lower()), full) or not _readable_here(full):
             continue
+        if len(hits) >= limit:
+            note = note or ("The first %d matching documents of the User Knowledge folder are shown and the rest weren't "
+                            "searched: search for more words, or raise limit." % limit)
+            break
         try:
             text = _cached_text(full)
         except (KnowledgeError, OSError):
@@ -2228,7 +2315,7 @@ def _search_unread(job, db, words, limit):
         if all(w in low for w in words):
             hits.append({"file": None, "path": USER_PREFIX + f["path"], "user_knowledge": True,
                          "not_in_database": True, "snippet": _snippet(text, words)})
-    return hits
+    return hits, note
 
 
 # ---------------------------------------------------------------------------

@@ -5,14 +5,17 @@
 # right-click the commit -> Create Tag "v<version>"; Push origin. Check the run under the repository's Actions tab.
 # Preview the same zip locally with: powershell -ExecutionPolicy Bypass -File tools\make_release.ps1  (-> dist\)
 #
-# How it works: one job on GitHub's Ubuntu runner. It checks out the tagged commit, copies each path in
+# How it works: two jobs. "check" runs the five offline tests on a Windows runner (TBC MCP is a Windows program and the
+# tests use Windows paths); "package" starts only when they all passed. It runs on GitHub's Ubuntu runner: it checks out the tagged commit, copies each path in
 # release_files.txt into dist/tbc-mcp-<tag>/, removes __pycache__, *.pyc, crash_log.md, tbc_errors.log, *.tmp
 # and knowledge/license (the same clean-up as make_release.ps1), zips that folder to dist/tbc-mcp-<tag>.zip,
 # and creates the GitHub Release <tag> with that zip attached, fixed install notes and GitHub's generated
 # change list. If a release for the tag already exists, only the zip is replaced (--clobber); its notes are
 # left as they are. The zip name comes from the tag, so the first step refuses a tag that isn't exactly
-# "v" + SERVER_VERSION: a mistyped "v.0.4.0" once published a release and zip under that name.
-# No TBC and no Python are involved; nothing is tested here.
+# "v" + SERVER_VERSION: a mistyped "v.0.4.0" once published a release and zip under that name. The next one refuses a
+# macro (BRIDGE_VERSION) that isn't the one the server was made for (BRIDGE_EXPECTED).
+# No TBC is involved: the live suites are run by hand before a release.
+# The actions are named by commit (the version is in the comment), so what runs here can't change under us.
 name: Release package
 
 # runs only when a tag starting with "v" is pushed (not on ordinary commits)
@@ -22,14 +25,44 @@ on:
       - "v*"
 
 permissions:
-  contents: write   # needed to create the release and upload the zip
+  contents: read
 
 jobs:
-  package:
-    runs-on: ubuntu-latest
+  check:
+    runs-on: windows-latest
     steps:
       - name: Check out the tagged code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+
+      - name: Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5.6.0
+        with:
+          python-version: "3.12"
+
+      # All five run even when one fails, so the log shows everything; any failure stops the release. TEMP is set to the
+      # long path of the profile's own temp folder, as on a normal PC (the runner's TEMP is a short RUNNER~1 path).
+      - name: Offline tests
+        shell: powershell
+        run: |
+          python -m pip install -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:TEMP = $env:TMP = Join-Path $env:USERPROFILE 'AppData\Local\Temp'
+          $failed = @()
+          foreach ($t in 'test_project_knowledge', 'test_knowledge_split', 'test_knowledge_audit', 'test_server_fixes', 'test_watchdog') {
+            Write-Host "=== $t"
+            python "tests\$t.py"
+            if ($LASTEXITCODE -ne 0) { $failed += $t }
+          }
+          if ($failed) { Write-Host "::error::Failed: $($failed -join ', ')"; exit 1 }
+
+  package:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # needed to create the release and upload the zip
+    steps:
+      - name: Check out the tagged code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
 
       # SERVER_VERSION = "0.5.0" in the server must be tagged v0.5.0; anything else stops here, before a release
       - name: Tag matches SERVER_VERSION
@@ -37,6 +70,16 @@ jobs:
           version=$(sed -n 's/^SERVER_VERSION = "\(.*\)"$/\1/p' mcp_server/tbc_mcp_server.py)
           if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
             echo "::error::Tag ${GITHUB_REF_NAME} doesn't match SERVER_VERSION ${version} (expected v${version})."
+            exit 1
+          fi
+
+      # The macro and the server are released together: bridge_status would warn every user otherwise
+      - name: The macro is the one the server expects
+        run: |
+          bridge=$(sed -n 's/^BRIDGE_VERSION = "\([^"]*\)".*/\1/p' tbc_macro/TbcMcpBridge.py)
+          expected=$(sed -n 's/^BRIDGE_EXPECTED = "\([^"]*\)".*/\1/p' mcp_server/tbc_mcp_server.py)
+          if [ -z "${bridge}" ] || [ "${bridge}" != "${expected}" ]; then
+            echo "::error::BRIDGE_VERSION ${bridge} (tbc_macro) isn't BRIDGE_EXPECTED ${expected} (mcp_server)."
             exit 1
           fi
 

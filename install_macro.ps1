@@ -10,17 +10,21 @@
 # and needs no reinstall.
 #
 # What it does:
-#   install    creates C:\ProgramData\Trimble\MacroCommands3\MCP, copies tbc_macro\TbcMcpBridge.py into it,
-#              creates an empty MCP.dict there and gives the local Users group Modify rights on that folder, keeps
-#              a copy of this script in C:\ProgramData\TBC-MCP and adds "TBC MCP bridge macro" to Windows
-#              Settings > Apps (as Civil 3D MCP's installer does), so it can be removed from there too
+#   install    creates C:\ProgramData\Trimble\MacroCommands3\MCP, copies tbc_macro\TbcMcpBridge.py into it and
+#              creates an empty MCP.dict there. Only administrators can change the macro (it runs inside TBC, as
+#              whoever starts TBC); the user who started this script may write MCP.dict, TBC's own cache, and
+#              nothing else. An existing MCP folder is removed and made new (up to 0.6.1 every user could change it);
+#              when it holds files that aren't this macro's, nothing is changed and they are named. Keeps a copy of this script in C:\ProgramData\TBC-MCP, which only administrators can change,
+#              and adds "TBC MCP bridge macro" to Windows Settings > Apps (as Civil 3D MCP's installer does), so it
+#              can be removed from there too
 #   uninstall  deletes the whole MCP folder, C:\ProgramData\TBC-MCP and the Apps entry (nothing else under
 #              MacroCommands3 is touched; the AI settings, session files and log in %LOCALAPPDATA%\TBC-MCP are kept)
 # How: when not already elevated, the script starts a second copy of itself as administrator (UAC prompt),
-# waits for it and reports the result; the elevated copy does the actual work.
+# waits for it and reports the result; the elevated copy does the actual work. -UserSid tells that copy who started
+# the script (the administrator who answers the UAC prompt can be someone else); it is not meant to be typed.
 # Exit code: 0 on success, 1 when the UAC prompt was cancelled or the elevated copy failed (its exit code is
 # passed on).
-param([switch]$Uninstall)
+param([switch]$Uninstall, [string]$UserSid)
 $ErrorActionPreference = 'Stop'
 $dest = "C:\ProgramData\Trimble\MacroCommands3\MCP"
 $src = Join-Path $PSScriptRoot "tbc_macro\TbcMcpBridge.py"
@@ -37,6 +41,7 @@ if (-not $isAdmin) {
     # same script, same switch, in a new elevated powershell.exe; the path is quoted for folders with spaces
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
     if ($Uninstall) { $argList += '-Uninstall' }
+    else { $argList += @('-UserSid', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) }
     try {
         # -Verb RunAs shows the UAC prompt; -Wait -PassThru gives back the process to read its exit code
         $p = Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait -PassThru
@@ -61,17 +66,57 @@ if (-not $isAdmin) {
 }
 
 # --- elevated part: does the actual install / uninstall (prints nothing on success) ---
+# icacls is a native program, so failure shows in $LASTEXITCODE rather than as an exception. Rights are given to
+# well-known SIDs, which are the same on any Windows language: *S-1-5-32-544 Administrators, *S-1-5-18 SYSTEM,
+# *S-1-5-32-545 Users.
+function Set-Rights {
+    & icacls @args /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls $args failed ($LASTEXITCODE)" }
+}
+# Removes a folder, or only the link when it is one. rd doesn't follow links inside it either; icacls /T does, so rights
+# are only ever set on folders made new here, never on one that other users could put a link in.
+function Remove-Folder($path) {
+    if (Test-Path $path) { & cmd.exe /c rd /s /q $path }
+    if (Test-Path $path) { throw "$path couldn't be removed. Close TBC and any window showing that folder, then run this again." }
+}
 try {
     if ($Uninstall) {
-        if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+        Remove-Folder $dest
         if (Test-Path $appKey) { Remove-Item -Recurse -Force $appKey }
-        if (Test-Path $keep) { Remove-Item -Recurse -Force $keep }
+        Remove-Folder $keep
     } else {
-        New-Item -ItemType Directory -Force $dest | Out-Null
-        Copy-Item $src $dest -Force
-        # A copy of this script, so uninstalling from Settings > Apps works after the zip is gone
-        New-Item -ItemType Directory -Force $keep | Out-Null
-        if ($PSCommandPath -ne (Join-Path $keep "install_macro.ps1")) { Copy-Item $PSCommandPath $keep -Force }
+        if (-not (Test-Path $src)) { throw "$src is missing: run this script from the unzipped tbc-mcp folder." }
+        if (-not $UserSid) { $UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+        if ($UserSid -notmatch '^S-1-[0-9-]+$') { throw "-UserSid is not a Windows user's SID: $UserSid" }
+        # Every user could change this folder up to 0.6.1, so nothing in it is kept: a file that is only overwritten keeps
+        # its old owner and rights, and TBC would load any other macro put there. Someone may have put their own files
+        # there on purpose, though, so those are never deleted: the install stops and names them.
+        if ((Test-Path $dest) -and -not ((Get-Item -Force $dest).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            $other = @(Get-ChildItem -Force $dest | Where-Object { @('TbcMcpBridge.py', 'MCP.dict') -notcontains $_.Name })
+            if ($other) {
+                throw "$dest holds files that aren't part of this macro: $($other.Name -join ', '). Nothing was changed. Move them somewhere else (or delete them), then run this again."
+            }
+        }
+        Remove-Folder $dest
+        $dict = Join-Path $dest "MCP.dict"
+        New-Item -ItemType Directory $dest | Out-Null
+        Copy-Item $src $dest
+        # Administrators own it, with the rights MacroCommands3 hands down: administrators may change, users may read
+        Set-Rights $dest /setowner "*S-1-5-32-544" /T
+        Set-Rights $dest /reset /T
+        # TBC keeps a per-folder macro cache (MCP.dict) that it writes as the user running it: that one file is writable,
+        # for the user who started this script. (If a TBC release turns out to need more, this is the place.)
+        New-Item -ItemType File $dict | Out-Null
+        Set-Rights $dict /grant "*${UserSid}:(M)"
+        # A copy of this script, so uninstalling from Settings > Apps works after the zip is gone. That runs it as
+        # administrator, and any user can make folders in ProgramData: so the folder is always made new (New-Item fails
+        # when it exists), closed to other users before the copy goes in, and must be empty then.
+        Remove-Folder $keep
+        New-Item -ItemType Directory $keep | Out-Null
+        Set-Rights $keep /setowner "*S-1-5-32-544"
+        Set-Rights $keep /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
+        if (Get-ChildItem -Force $keep) { throw "Another program put files in $keep during the install: run it again." }
+        Copy-Item $PSCommandPath (Join-Path $keep "install_macro.ps1")
         $ver = (Select-String -Path $src -Pattern '^BRIDGE_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
         New-Item -Path $appKey -Force | Out-Null
         $cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$keep\install_macro.ps1`" -Uninstall"
@@ -82,15 +127,6 @@ try {
         }
         New-ItemProperty -Path $appKey -Name NoModify -Value 1 -PropertyType DWord -Force | Out-Null
         New-ItemProperty -Path $appKey -Name NoRepair -Value 1 -PropertyType DWord -Force | Out-Null
-        # TBC keeps a per-folder macro cache (MCP.dict) and must be able to write it as a normal user.
-        # Grant Users modify on this MCP folder only (not the rest of MacroCommands3).
-        $dict = Join-Path $dest "MCP.dict"
-        if (-not (Test-Path $dict)) { New-Item -ItemType File $dict | Out-Null }
-        # *S-1-5-32-545 is the well-known SID of the local Users group (works on any Windows language);
-        # (OI)(CI)M = Modify, inherited by files and subfolders; /T applies it to what is already there; /Q quiet.
-        # icacls is a native program, so failure shows in $LASTEXITCODE rather than as an exception.
-        & icacls $dest /grant "*S-1-5-32-545:(OI)(CI)M" /T /Q | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "icacls failed ($LASTEXITCODE)" }
     }
 } catch {
     # keep the elevated window open so the error can be read before it closes

@@ -18,7 +18,7 @@ The index (one string per type and public member) is built once per TBC process 
 
 Actions
   search  ARGS {query (regex, case-insensitive), kind (type|method|property|field|event), limit (40)}
-          -> {total, ids: [...], built: bool (index built by this call), assemblies}
+          -> {total, ids: [...], built: bool (index built by this call), indexed: number of ids in the index}
   type    ARGS {name (full or short type name), limit (300)} -> {type, base, interfaces, members: [...]}
 Read only: nothing in the project or the UI changes.
 """

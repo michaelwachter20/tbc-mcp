@@ -6,7 +6,7 @@ adds then deletes a test lesson. Usage: python test_v2_e2e.py
 
 Needs TBC
     Yes: TBC 2026.10 with a project open (use a copy) and the MCP Bridge macro on. Talks to the server
-    exactly like an MCP client (stdio JSON-RPC), against the real bridge info file.
+    exactly like an MCP client (stdio JSON-RPC), against the running bridge.
 
 How to run
     py -3.12 tests\\test_v2_e2e.py

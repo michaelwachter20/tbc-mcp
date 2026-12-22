@@ -68,8 +68,8 @@ SECTIONS (in file order)
 LIFE CYCLE
   main() starts the watchdog thread (unless TBC_MCP_EXIT_WITH_TBC=0 or TBC_MCP_PORT is set), then reads stdin
   line by line until the client closes it:
-    initialize -> protocol version, capabilities, INSTRUCTIONS plus the user's standing preferences (K.prefs_text())
-                  and the suite's good practices (PR.practices_text())
+    initialize -> protocol version, capabilities, INSTRUCTIONS plus how many preferences, practices and own skills
+                  come with the working_safely_in_tbc skill (build_instructions)
     tools/list -> TOOLS as MCP tool objects (name, description, inputSchema, annotations)
     tools/call -> TOOL_MAP[name][3](arguments). BridgeError / K.KnowledgeError become isError results carrying the
                   message text (written for the AI to read); any other exception also becomes an isError result
@@ -78,8 +78,8 @@ LIFE CYCLE
   Pings and notifications are answered by the reader thread at once; every other request is queued for one
   worker thread, so tool calls run one at a time, in order, while pings still get answered during a long call.
   Nothing talks to TBC at startup: a missing bridge is reported per tool call, so the server may start before TBC.
-  watch_tbc() polls the info file every 2 s; once it has seen a live TBC pid and that pid is gone, it removes the
-  stale info file and ends the process (os._exit), so no orphaned server is left behind (tests/test_watchdog.py).
+  watch_tbc() looks at the session files (or bridge 0.2.0's info file) every 2 s; once every TBC it has seen is gone,
+  it ends the process (os._exit), so no orphaned server is left behind (tests/test_watchdog.py).
 
 ADDING A TOOL
   1. Write a handler t_<name>(a) returning a JSON-able value (dict, list or str); `a` is the tool's arguments
@@ -94,13 +94,14 @@ ADDING A TOOL
   4. Add the tool to README > Tool catalog.
 
 Environment variables (all optional):
-  TBC_MCP_INFO      path of the bridge info file the server reads (default %TEMP%\\tbc_mcp_bridge.json); for
-                    tests with a stand-in bridge: the macro in TBC always writes to %TEMP%
+  TBC_MCP_INFO      path of bridge 0.2.0's info file (default %TEMP%\\tbc_mcp_bridge.json); for tests with a
+                    stand-in bridge: no macro reads this variable, and since 0.3.0 it writes session files instead
   TBC_MCP_PORT      override port      (with TBC_MCP_TOKEN)
   TBC_MCP_TOKEN     override token
   TBC_MCP_TIMEOUT   seconds to wait for TBC to answer (default 120)
   TBC_SDK_DOCS      folder with the SDK *.xml docs (default C:\\Program Files (x86)\\Trimble\\Macros SDK)
-  TBC_MCP_ALLOW_PYTHON  set to 0 to hide the execute_python tool
+  TBC_MCP_ALLOW_PYTHON  set to 0 to hide the execute_python tool and refuse saving scripts (tbc_script action=save);
+                    scripts that are already saved still run
   TBC_MCP_EXIT_WITH_TBC set to 0 to keep running after TBC closes (default: exit when TBC exits/crashes)
   PROJECT_KNOWLEDGE_DIR the suite's shared folder: project databases, practices.json and (by default) TBC's learned
                     know-how in its tbc\\ folder (default Documents\\Project Knowledge; CIVIL3D_KNOWLEDGE_DIR, the
@@ -143,9 +144,9 @@ IPY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ipy")
 
 # Reported to the client in the initialize answer (serverInfo)
 SERVER_NAME = "tbc-mcp"
-SERVER_VERSION = "0.6.1"
+SERVER_VERSION = "0.6.2"
 # The bridge macro this server was written with; an older one is told to be updated (bridge_status, advice)
-BRIDGE_EXPECTED = "0.3.0"
+BRIDGE_EXPECTED = "0.3.1"
 # MCP protocol revisions this server answers with; the first is used when the client asks for one not listed
 # (2025-11-25 is the newest, as in the MCP SDK Civil 3D MCP uses; nothing used here differs between them)
 SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -185,8 +186,8 @@ class BridgeError(Exception):
     into an MCP result with isError=true and the message as text, so the AI can react instead of crashing.
 
     code: a TBC.* error code (TBC.PERMISSION_DENIED, TBC.SESSION_REQUIRED, TBC.TIMEOUT ...); None lets handle()
-          infer one from the message (infer_code). outcome: not_started / failed / unknown when the raiser knows
-          better than the per-call record (answers.outcome_of).
+          infer one from the message (infer_code). outcome: not_started (this request) / failed / unknown (the whole
+          call) when the raiser knows better than the per-call record (answers.outcome_of).
     """
     def __init__(self, message, code=None, outcome=None):
         Exception.__init__(self, message)
@@ -282,6 +283,20 @@ def version_tuple(v):
         return (0,)
 
 
+# Bridge versions of manual connections (TBC_MCP_PORT + TBC_MCP_TOKEN), by key: no session file says them
+_manual_versions = {}
+
+
+def bridge_version(s):
+    """The bridge version of session `s` (bridge_endpoint) as text. A manual connection has no session file to say
+    it, so its bridge is asked once (ping). None when it can't be told."""
+    if s.get("bridgeVersion") or not s.get("manual"):
+        return s.get("bridgeVersion")
+    if s["key"] not in _manual_versions:
+        _manual_versions[s["key"]] = (call_bridge("ping", timeout=10) or {}).get("bridge_version")
+    return _manual_versions[s["key"]]
+
+
 # Bridge methods that change the project (or start a TBC command): the bridge checks them against the AI
 # permission level set on the ribbon (Edit or higher); every other method only reads
 WRITE_METHODS = {"create_points", "create_linestring", "create_layer", "set_properties", "save_project",
@@ -300,7 +315,7 @@ def bridge_intent(method, params):
 _LEGACY_ERRORS = (("invalid token", "TBC.AUTH_REQUIRED"), ("unknown method", "TBC.METHOD_NOT_FOUND"))
 
 
-def call_bridge(method, params=None, timeout=None):
+def call_bridge(method, params=None, timeout=None, counts=True):
     """Send one request to the bridge macro inside TBC and return its "result".
 
     method:  name of a bridge handler (h_<method> in tbc_macro/TbcMcpBridge.py), e.g. "ping", "project_info",
@@ -309,6 +324,8 @@ def call_bridge(method, params=None, timeout=None):
              the bridge what the code does; without one it counts as code that may change the project.
     timeout: seconds to wait for the answer (default TIMEOUT = TBC_MCP_TIMEOUT, 120 s). The connect itself
              always gets a short 5 s (the bridge is on this machine's loopback address).
+    counts:  False for a request that only asks whether an edit is allowed (native_gate): it changes nothing, so it
+             doesn't count for the call's outcome.
     Returns the handler's JSON-converted result (execute_python returns {"stdout": ..., "result": ...};
     run_command returns {"queued": true} immediately because the bridge runs commands fire-and-forget).
     Raises BridgeError with a code: no session (TBC.NOT_RUNNING, TBC.SESSION_REQUIRED, TBC.UNAVAILABLE), connection
@@ -319,13 +336,15 @@ def call_bridge(method, params=None, timeout=None):
     "grant"?: <from tbc_session action=unlock>, "method", "params"}.
     Side effects: whatever the bridge method does in TBC. Inside TBC the work runs on the UI thread at
     Dispatcher Background priority, so this call waits until TBC's UI thread is free. A request that can change
-    the project is recorded (answers.track_write) once it is sent, for the outcome of a failed tool call.
+    the project is recorded (answers.track_write) once it is sent, and taken off again when the bridge refused it,
+    for the outcome of a failed tool call.
     """
     s = bridge_endpoint()
     params = dict(params or {})
-    intent = bridge_intent(method, params)
-    if version_tuple(s.get("bridgeVersion")) < (0, 3, 0) and params.pop("rollback", None):
+    writes = counts and bridge_intent(method, params) in ("edit", "code")
+    if params.get("rollback") and version_tuple(bridge_version(s)) < (0, 3, 0):
         # bridge 0.2.0 can't roll a query back: run it without a transaction, as read scripts always ran there
+        params.pop("rollback")
         params["transaction"] = False
     rid = "%s.%d" % (A.request_id() or "tbc", next(_ids))
     req = {"id": rid, "auth": s["key"], "token": s["key"], "method": method, "params": params}
@@ -339,8 +358,8 @@ def call_bridge(method, params=None, timeout=None):
             # Protocol: exactly one JSON object per line in each direction (the bridge reads with ReadLine)
             sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
             sent = True
-            if intent in ("edit", "code"):
-                A.track_write()
+            if writes:
+                A.track_write(rid)
             buf = b""
             # Answers can be large (panel states, entity lists): read until the terminating newline
             while not buf.endswith(b"\n"):
@@ -355,15 +374,19 @@ def call_bridge(method, params=None, timeout=None):
     except socket.timeout:
         # NOTE: tbc_busy() recognises this message by its "Timed out" prefix and treats it as "TBC is busy"
         raise BridgeError("Timed out waiting for TBC (it may be busy or showing a dialog).", code="TBC.TIMEOUT",
-                          outcome="unknown" if sent and intent in ("edit", "code") else "not_started")
+                          outcome="unknown" if sent and writes else "not_started")
     except OSError as ex:
         raise BridgeError("Connection to TBC broke: %s" % ex, code="TBC.CONNECTION_LOST",
-                          outcome="unknown" if sent and intent in ("edit", "code") else "not_started")
+                          outcome="unknown" if sent and writes else "not_started")
     if not buf:
         raise BridgeError("Bridge closed the connection without answering.", code="TBC.CONNECTION_LOST",
-                          outcome="unknown" if intent in ("edit", "code") else "not_started")
-    # A malformed answer raises ValueError here (not BridgeError); handle() still reports it as an isError result
-    resp = json.loads(buf.decode("utf-8-sig"))
+                          outcome="unknown" if writes else "not_started")
+    try:
+        resp = json.loads(buf.decode("utf-8-sig"))
+    except ValueError:
+        # Cut off half-way (TBC closed while answering): the request itself may well have run
+        raise BridgeError("The connection to TBC broke in the middle of its answer.", code="TBC.CONNECTION_LOST",
+                          outcome="unknown" if writes else "not_started")
     if not resp.get("ok"):
         # Errors raised inside TBC come back with the IronPython traceback: pass it on, the AI needs it to fix
         # its execute_python code
@@ -378,6 +401,8 @@ def call_bridge(method, params=None, timeout=None):
                     "the AI connection off and on in TBC.)")
         if resp.get("traceback"):
             msg += "\n\nTraceback (inside TBC):\n" + resp["traceback"]
+        if code in A.NOT_STARTED_CODES:
+            A.untrack_write(rid)  # refused before it ran
         raise BridgeError(msg, code=code,
                           outcome="not_started" if code in A.NOT_STARTED_CODES else None)
     return resp.get("result")
@@ -430,13 +455,15 @@ def run_ipy(module, action, args, transaction=False, intent=None):
 # panel tools (run_command, command_ui_*, ui_grid, tbc_dialogs, tbc_view).
 #
 # Dialog dicts used throughout (built by dialogs_snapshot / native_dialogs):
-#   TBC dialog (WinForms or WPF): {"index": n, "title", "message", "fields", "buttons": [text or id, ...]}
+#   TBC dialog (WinForms or WPF): {"index": n, "title", "type": .NET type name, "wpf"?: True, "message", "fields",
+#                                  "buttons": [text or id, ...]}
 #   standard Windows dialog:      {"native": True, "hwnd", "title", "message", "buttons"}
 
 # The only buttons ever pressed automatically: they back out of a popup (README: "Only Cancel, Close or No are
 # ever pressed automatically"). Compared lower-cased against the button text. The one exception is the OK of the
-# information popups listed in KNOWN_OK_POPUPS (below safe_dismiss).
-SAFE_BUTTONS = ("cancel", "close", "no", "abort")
+# information popups listed in KNOWN_OK_POPUPS (below safe_dismiss). In order of preference: with several of them on one
+# popup the first in this list is pressed ("Save changes?" Yes / No / Cancel: No would throw the changes away).
+SAFE_BUTTONS = ("cancel", "close", "abort", "no")
 # Substrings of a popup's title + message that mark it as a license/subscription popup ("licens" matches license,
 # licensed, licensing). Licensing is the user's business: such popups are only ever closed with X.
 LICENSE_WORDS = ("licens", "subscription", "entitlement", "not authorized", "unauthorized")
@@ -446,7 +473,7 @@ def is_license_dialog(d):
     """True if dialog dict d looks like a TBC license / subscription popup (LICENSE_WORDS in title or message).
 
     Callers never press a button other than X on such a popup (safe_dismiss, ui_after, t_command_ui_open), and
-    t_tbc_dialogs refuses a non-backing-out button while one is open unless force=true.
+    guard_press refuses a non-backing-out button while one is open unless force=true.
     """
     t = ("%s %s" % (d.get("title") or "", d.get("message") or "")).lower()
     return any(w in t for w in LICENSE_WORDS)
@@ -474,7 +501,10 @@ def check_license(key):
 
 # Substrings of a popup's title + message that mark a TBC progress window ("comput" matches Compute Project /
 # Computing the project, "recalculat" matches recalculate / recalculating)
-BUSY_WORDS = ("comput", "processing", "progress", "please wait", "loading", "calculating", "recalculat")
+BUSY_WORDS = ("comput", "processing", "progress", "please wait", "loading", "calculating", "recalculat", "importing",
+              "exporting", "saving", "opening", "creating", "reading", "writing")
+# TBC's progress window classes (.NET type names without namespace and generic suffix), whatever text they show
+BUSY_TYPES = ("ProgressForm", "ProgressFormAsync", "ProgressModalDialog", "ProgressDialog")
 # TBC error popups are appended here (memory/tbc_errors.log in the learned know-how folder K.USER_ROOT, never in the
 # repository) so they can be investigated later.
 ERROR_LOG = os.path.join(K.USER_ROOT, "memory", "tbc_errors.log")
@@ -484,13 +514,24 @@ def is_busy_dialog(d):
     """TBC progress windows (e.g. 'Compute Project' / 'Computing the project' with only a Cancel button).
     These must never be dismissed - pressing Cancel aborts the computation.
 
-    d: dialog dict. True when BUSY_WORDS appear in title + message AND the window has no buttons or only Cancel
-    (so an ordinary question that merely mentions "processing" next to Yes/No is not mistaken for one).
-    Used by tbc_busy (to wait), safe_dismiss and t_import (to leave such windows alone).
+    d: dialog dict. True when the window has no buttons or only Cancel and BUSY_WORDS appear in title + message (so an
+    ordinary question that merely mentions "processing" next to Yes/No is not mistaken for one), or when it is one
+    of TBC's progress window classes (BUSY_TYPES) and offers nothing that answers it (OK, Close, Yes, No).
+    Used by tbc_busy (to wait), safe_dismiss, guard_press and t_import (to leave such windows alone).
     """
     t = ("%s %s" % (d.get("title") or "", d.get("message") or "")).lower()
-    btns = [b.lower() for b in d.get("buttons") or [] if b]
+    btns = [b.strip().lower() for b in d.get("buttons") or [] if b]
+    if str(d.get("type") or "").split("[")[0].split("`")[0].rsplit(".", 1)[-1] in BUSY_TYPES:
+        return not any(b in ("ok", "close", "yes", "no") for b in btns)
     return any(w in t for w in BUSY_WORDS) and (not btns or btns == ["cancel"])
+
+
+def waiting_popups(dialogs):
+    """The popups among `dialogs` that wait for an answer. While a progress window is up, a WPF window beside it doesn't
+    count (it may be an ordinary tool window: TBC doesn't say which WPF windows are modal), but a modal WinForms popup
+    or a standard Windows dialog does: TBC asks something in the middle of its work and goes on only once answered."""
+    busy = any(is_busy_dialog(d) for d in dialogs)
+    return [d for d in dialogs if not is_busy_dialog(d) and not (busy and d.get("wpf"))]
 
 
 # The buttons a TBC error report can have besides its "<<" / ">>" details toggle (lower case). A dialog with any other
@@ -531,23 +572,25 @@ def log_tbc_error(d, context=""):
 def tbc_busy():
     """True while TBC is computing (project calculate loop or a progress window is up).
 
-    Checks, in this order: any progress window among the open popups (is_busy_dialog) -> busy; any other popup
-    -> NOT busy; then the project's InCalculateLoop flag read through execute_python. A popup that waits for an
-    answer can be shown from inside the calculate loop (e.g. "Projection Definition" after the first grid point
+    Checks, in this order: a popup that waits for an answer (waiting_popups) -> NOT busy; a progress window
+    (is_busy_dialog) -> busy; then the project's InCalculateLoop flag ("calculating" in the UI state). A popup that
+    waits for an answer can be shown from inside the calculate loop (e.g. "Projection Definition" after the first grid point
     in a new project): InCalculateLoop then stays True until someone answers it, so counting it as busy would
     make wait_idle wait out its whole timeout in front of a popup that only needs a click. Callers deal with
     popups themselves (ui_after reports them, command_ui_open refuses, safe_dismiss closes them).
     A bridge timeout also counts as busy, because the bridge can only answer when TBC's UI thread is free.
     Other BridgeErrors (e.g. bridge not running) propagate.
-    Read-only: several small bridge calls, nothing is changed in TBC.
+    Read-only: one small bridge call, plus one per open popup; nothing is changed in TBC.
     """
     try:
         st = ui_state(include_text=False)
         ds = dialogs_snapshot(st)
-        if any(is_busy_dialog(x) for x in ds):
-            return True
-        if ds:
+        if waiting_popups(ds):
             return False  # TBC is waiting for an answer, not computing (see above)
+        if ds:
+            return True
+        if "calculating" in st:
+            return bool(st["calculating"])
         # 60 s instead of the 120 s default: a slower answer is treated as "busy" and asked again by wait_idle
         return bool(call_bridge("execute_python", {"code": "result = bool(prj.InCalculateLoop) if prj is not None else False",
                                                    "transaction": False, "intent": "read"}, timeout=60).get("result"))
@@ -586,12 +629,53 @@ def wait_idle(timeout=None, settle=1.5):
         if time.time() - idle_since >= (settle if waited else 0):
             return round(time.time() - t0, 1)
         time.sleep(0.5)
-    raise BridgeError("TBC is still computing after %d s; waiting longer is up to the user." % timeout)
+    raise BridgeError("TBC is still computing after %d s; waiting longer is up to the user." % timeout, code="TBC.BUSY")
+
+
+def refuse_open_popups():
+    """Raise when a popup is open: a command started behind one doesn't do what it should, and the popup's question
+    is still unanswered. Called right before a command is started (t_command_ui_open, t_run_command, t_delete_entities)."""
+    ds = dialogs_snapshot()
+    if ds:
+        raise BridgeError("Popups are already open in TBC; deal with them first (tbc_dialogs): %s"
+                          % [(x.get("title"), x.get("buttons")) for x in ds], code="TBC.REFUSED")
+
+
+def guard_press(button, scope=None, native=False, force=False):
+    """Refuse a press inside a popup that must not be made: any button of a progress window (its Cancel aborts what TBC
+    is doing) and, unless force=true, a button other than Cancel/Close/Abort/No while a license popup is open.
+
+    button: text as given by the AI; scope: "dialog:<i>" (presses in a panel or pane are not checked); native: the
+    button is one of a standard Windows dialog. Used by command_ui_click, command_ui_fill, ui_grid and tbc_dialogs, so
+    every way to press a button in a popup has the same guard. Read-only.
+    """
+    scope = str(scope or "")
+    if not native and not scope.startswith("dialog"):
+        return
+    b = str(button or "").replace("&", "").strip().lower()
+    ds = dialogs_snapshot()
+    if native:
+        target = [d for d in ds if d.get("native") and b in [x.strip().lower() for x in d.get("buttons") or []]]
+    else:
+        i = int(scope.split(":")[1]) if ":" in scope else 0
+        target = [d for d in ds if not d.get("native") and d.get("index") == i]
+    for d in target:
+        if is_busy_dialog(d):
+            raise BridgeError("Refusing to press '%s' on TBC's progress window (%s): it would abort what TBC is doing. "
+                              "Wait with tbc_wait_idle; stopping it is up to the user." % (button, d.get("title")),
+                              code="TBC.REFUSED")
+    if force or b in SAFE_BUTTONS:
+        return
+    # Conservative: refused if ANY open popup is a license popup, not only the one being clicked
+    lic = [x for x in ds if is_license_dialog(x)]
+    if lic:
+        raise BridgeError("Refusing to press '%s' on a license popup (%s). Use tbc_dialogs action=dismiss to back out; "
+                          "only the user should change licensing." % (button or "", lic[0].get("title")), code="TBC.REFUSED")
 
 
 def safe_dismiss(dialogs=None):
-    """Dismiss popups WITHOUT ever pressing an unknown button: only Cancel/Close/No/Abort, otherwise close the
-    window like its X button. License popups are always closed with X. Progress windows are never touched
+    """Dismiss popups WITHOUT ever pressing an unknown button: only Cancel, else Close, Abort or No (SAFE_BUTTONS, in
+    that order), otherwise close the window like its X button. License popups are always closed with X. Progress windows are never touched
     (we wait for them instead). Error reports are logged before closing. Single pass, never loops.
     The one exception: information popups listed in KNOWN_OK_POPUPS (OK is their only button) get their OK.
 
@@ -624,11 +708,12 @@ def safe_dismiss(dialogs=None):
             log_tbc_error(d, "safe_dismiss")
             actions.append({"dialog": d.get("title"), "action": "TBC ERROR logged to %s" % ERROR_LOG, "error": d.get("message")})
         lic = is_license_dialog(d)
-        safe = [b for b in d.get("buttons") or [] if b and b.strip().lower() in SAFE_BUTTONS]
+        safe = sorted([b for b in d.get("buttons") or [] if b and b.strip().lower() in SAFE_BUTTONS],
+                      key=lambda b: SAFE_BUTTONS.index(b.strip().lower()))
         try:
             if safe and not lic:
                 if d.get("native"):
-                    native_dialogs(click=safe[0])
+                    native_dialogs(click=safe[0], hwnd=d["hwnd"])
                 else:
                     run_ipy("command_ui", "click", {"button": safe[0], "scope": "dialog:%d" % d["index"]})
                 actions.append({"dialog": d.get("title"), "action": "pressed " + safe[0], "license": lic})
@@ -700,12 +785,15 @@ def call_bridge_watched(method, params=None, timeout=None, first_wait=2.0, poll=
     modal popup; otherwise they simply queue behind the request). KNOWN_OK_POPUPS are answered with OK and the
     request then finishes normally; its result gets "popups_answered". Any other popup is not answered: a
     BridgeError names it, so the AI reads it with tbc_dialogs and answers it (or asks the user) - the change may
-    already be made, which the message says. Errors of the request itself are raised as call_bridge raises them.
+    already be made, which the message says (outcome unknown). Errors of the request itself are raised as call_bridge
+    raises them.
     """
     box = {}
+    call = A.current_call()
 
     def work():
         """The request itself, on the helper thread; its result or exception goes into `box`."""
+        A.join_call(call)  # what is sent from here counts for this tool call's outcome
         try:
             box["result"] = call_bridge(method, params, timeout)
         except Exception as ex:  # handed to the caller's thread below
@@ -723,10 +811,11 @@ def call_bridge_watched(method, params=None, timeout=None, first_wait=2.0, poll=
             known = [d for d in ds if is_known_ok_popup(d)]
             if known:
                 answered += answer_known_popups(known)
-            elif not any(is_busy_dialog(d) for d in ds):
+            elif waiting_popups(ds):
                 raise BridgeError("TBC opened a popup while doing '%s' and waits for an answer; the change may already "
                                   "be made (check with the read tools afterwards). Read the popup with tbc_dialogs and "
-                                  "answer it, or ask the user: %s" % (method, [(d.get("title"), d.get("buttons")) for d in ds]))
+                                  "answer it, or ask the user: %s" % (method, [(d.get("title"), d.get("buttons")) for d in ds]),
+                                  code="TBC.BUSY", outcome="unknown")
         th.join(poll)
     if "error" in box:
         raise box["error"]
@@ -778,7 +867,7 @@ def t_run_command(a):
     """Tool run_command: launch a TBC command by key, as the user would from the ribbon.
 
     a: {"key": str, "args": list (passed to TBC's ExecuteCommand), "confirm": bool}.
-    Safety order: license check (no license popup), danger confirm, wait until TBC is idle, pace launches.
+    Safety order: license check (no license popup), danger confirm, wait until TBC is idle, no popup open, pace launches.
     Returns the bridge's {"queued": true}: the bridge starts the command asynchronously on TBC's UI thread
     (a command may open a modal dialog that would otherwise block the bridge), so this does NOT wait for the
     command to open or finish. Use command_ui_open when the panel is needed.
@@ -786,6 +875,7 @@ def t_run_command(a):
     check_license(a["key"])
     check_known_danger(a["key"], a.get("confirm"))
     wait_idle()
+    refuse_open_popups()
     pace_command()
     return call_bridge("run_command", {"key": a["key"], "args": a.get("args") or []})
 
@@ -805,20 +895,29 @@ def t_list_commands(a):
     return r
 
 
-def native_dialogs(click=None, close_hwnd=None, set_file=None):
+def native_gate():
+    """Ask the bridge whether the AI may edit now, before the server itself presses something in a standard Windows
+    dialog: those presses don't go through the bridge, so without this the AI permission level, Pause and the password
+    would not apply to them. A request that does nothing, sent as an edit; the bridge's refusal is raised as it is."""
+    call_bridge("execute_python", {"code": "result = True", "transaction": False, "intent": "edit"}, timeout=30, counts=False)
+
+
+def native_dialogs(click=None, close_hwnd=None, set_file=None, hwnd=None):
     """Standard Windows dialogs (#32770, e.g. MessageBox / file pickers) owned by TBC. Optionally click a button
     or close one (WM_CLOSE, like its X).
 
     These are not WinForms/WPF windows, so command_ui (which runs inside TBC) does not see them; they are found
     from OUTSIDE TBC with the Win32 API: every visible top-level window of class "#32770" whose process is the
-    TBC pid from the bridge info file. No bridge call is involved: this runs entirely in the server process.
+    TBC pid of the session. Listing them makes no bridge call; pressing or typing first asks the bridge whether edits
+    are allowed (native_gate) and then counts as a change for the call's outcome.
 
     Exactly one mode per call (checked in this order):
       set_file=path   type the path into the first open Open/Save dialog's "File name" box and press Open/Save.
                       Returns {"file_set", "pressed", "dialog"}; BridgeError if no such dialog or button.
       close_hwnd=h    post WM_CLOSE to that window (like its X). Returns {"closed": h}.
       click=text      press the first button with that text (case-insensitive, "&" accelerators removed) in any
-                      native dialog. Returns {"clicked", "dialog"}; BridgeError listing the open dialogs if none.
+                      native dialog, or only in the dialog `hwnd` when given. Returns {"clicked", "dialog"};
+                      BridgeError listing the open dialogs if none.
       (none)          list them: [{"native": True, "hwnd", "title", "message" (static texts, max 1500 chars),
                       "buttons": [texts]}].
     Returns [] when not on Windows or when the info file has no pid (no bridge).
@@ -830,6 +929,8 @@ def native_dialogs(click=None, close_hwnd=None, set_file=None):
     pid = info.get("pid")
     if not pid:
         return []
+    if set_file or close_hwnd or click:
+        native_gate()
     import ctypes
     import ctypes.wintypes as W
     u = ctypes.windll.user32
@@ -894,6 +995,7 @@ def native_dialogs(click=None, close_hwnd=None, set_file=None):
                 continue  # not a file dialog (e.g. a MessageBox): try the next native dialog
             # Declare the argument types so the path is passed as a wide-string pointer (lParam of WM_SETTEXT).
             # Note: this sets argtypes on the shared user32.SendMessageW for the rest of the process.
+            A.track_write("native")
             u.SendMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, ctypes.c_wchar_p]
             # SendMessage (synchronous) so the text is in the box before the button is clicked
             u.SendMessageW(edits[0], 0x000C, 0, set_file)  # WM_SETTEXT
@@ -906,13 +1008,15 @@ def native_dialogs(click=None, close_hwnd=None, set_file=None):
     if close_hwnd:
         # WM_CLOSE is what the title-bar X sends: the dialog closes without any of its buttons being pressed.
         # (close_hwnd is not checked against the list above; callers pass an hwnd taken from it.)
+        A.track_write("native")
         u.PostMessageW(close_hwnd, 0x0010, 0, 0)  # WM_CLOSE
         return {"closed": close_hwnd}
     if click:
         # First matching button text in any of TBC's native dialogs (in EnumWindows order)
         for d in out:
             for hb, t in d["_buttons"]:
-                if t.lower() == click.lower():
+                if t.lower() == click.lower() and hwnd in (None, d["hwnd"]):
+                    A.track_write("native")
                     u.PostMessageW(hb, 0x00F5, 0, 0)  # BM_CLICK
                     return {"clicked": t, "dialog": d["title"]}
         raise BridgeError("No native dialog button '%s'. Open: %s" % (click, [(d["title"], d["buttons"]) for d in out]))
@@ -942,7 +1046,7 @@ def dialogs_snapshot(st=None):
 
     st: a ui_state() result to reuse (saves one bridge call); None = take a fresh one.
     For each TBC popup a second ui_state("dialog:<i>") call reads its content: "message" = the text fields'
-    values plus the free texts (max 1500 chars), "fields" (without the MessageRichTextBox that holds the
+    labels and values plus the free texts (max 1500 chars), "fields" (without the MessageRichTextBox that holds the
     message itself) and "buttons". If reading a popup fails, its bare {"index", "title", "type"} entry is used.
     Read-only; costs 1 + (number of TBC popups) bridge calls.
     """
@@ -951,12 +1055,18 @@ def dialogs_snapshot(st=None):
     for d in st.get("modal_dialogs", []):
         try:
             ds = ui_state("dialog:%d" % d["index"])
-            msg = " ".join([str(f.get("value")) for f in ds.get("fields", []) if f.get("kind") == "text"] + ds.get("texts", []))
-            out.append({"index": d["index"], "title": d["title"], "message": msg[:1500],
-                        "fields": [f for f in ds.get("fields", []) if f.get("id") != "MessageRichTextBox"],
-                        # icon-only buttons have no text: list them by id so they can still be named, never as None
-                        "buttons": [b.get("text") or b.get("id") or "" for b in ds.get("buttons", [])
-                                    if b.get("text") or b.get("id")]})
+            # a caption beside a text box is that field's label and not among "texts": without it part of what the
+            # popup says would be missing
+            msg = " ".join([" ".join(str(x) for x in (f.get("label"), f.get("value")) if x not in (None, ""))
+                            for f in ds.get("fields", []) if f.get("kind") == "text"] + ds.get("texts", []))
+            e = {"index": d["index"], "title": d["title"], "type": d.get("type"), "message": msg.strip()[:1500],
+                 "fields": [f for f in ds.get("fields", []) if f.get("id") != "MessageRichTextBox"],
+                 # icon-only buttons have no text: list them by id so they can still be named, never as None
+                 "buttons": [b.get("text") or b.get("id") or "" for b in ds.get("buttons", [])
+                             if b.get("text") or b.get("id")]}
+            if d.get("wpf"):
+                e["wpf"] = True
+            out.append(e)
         except BridgeError:
             out.append(d)
     out.extend(native_dialogs())
@@ -1007,6 +1117,7 @@ def ui_after(wait):
         snap["license_problem"] = [{"title": x.get("title"), "message": x.get("message")} for x in lic]
         snap["auto_dismissed"] = safe_dismiss(lic)
         d = [x for x in d if not is_license_dialog(x)]
+    d = [x for x in d if not is_busy_dialog(x)]  # a progress window behind the question is not for the AI to answer
     if d:
         # Any other popup is left open for the AI to read and answer (tbc_dialogs), not auto-dismissed
         snap["dialogs"] = d
@@ -1038,10 +1149,7 @@ def t_command_ui_open(a):
     check_license(key)
     check_known_danger(key, a.get("confirm"))
     wait_idle()
-    pre = dialogs_snapshot()
-    if pre:
-        raise BridgeError("Popups are already open in TBC; deal with them first (tbc_dialogs): %s"
-                          % [(x.get("title"), x.get("buttons")) for x in pre])
+    refuse_open_popups()
     # Remember which command was open before, to tell "the new panel is up" from "the old one is still there"
     before = ui_state(include_text=False).get("open_command")
     pace_command()
@@ -1122,11 +1230,25 @@ def t_command_ui_inspect(a):
 FILL_SETTLE_S = 0.8
 
 # Field orders TBC cannot handle: (command key, fields that need `required` to be filled first, required field)
-# The trigger fields are matched lower-cased against the label/id given by the caller; the required field by its
-# exact on-screen label. Add an entry here when another panel turns out to need a field before another.
+# The trigger fields (lower case) and the required field are on-screen labels; what the caller gives (label, start of a
+# label or id) is looked up in the panel first (panel_field). Add an entry here when another panel turns out to need a
+# field before another.
 FILL_ORDER_GUARDS = [
     ("DivideArea", ("origin", "end point"), "Area to Divide"),  # TBC crashed when Origin was typed with no area set
 ]
+
+
+def panel_field(fields, key):
+    """The field of a panel (ui_state's "fields") that `key` means - its id, its label or the start of one label - as
+    the panel engine will match it (command_ui._match), or None."""
+    k = str(key).strip().lower()
+    for hits in ([f for f in fields if str(f.get("id") or "").lower() == k],
+                 [f for f in fields if str(f.get("id") or "").lower().split("#")[0] == k],
+                 [f for f in fields if str(f.get("label") or "").lower() == k]):
+        if hits:
+            return hits[0]
+    hits = [f for f in fields if k and str(f.get("label") or "").lower().startswith(k)]
+    return hits[0] if len(hits) == 1 else None
 
 
 def guard_fill(pairs):
@@ -1140,14 +1262,22 @@ def guard_fill(pairs):
     """
     st = ui_state(include_text=False)
     key = (st.get("command") or {}).get("key")
+    fields = st.get("fields", [])
+
+    def label(name):
+        """On-screen label (lower case) of the field `name` means; the name itself when the panel has no such field."""
+        return str((panel_field(fields, name) or {}).get("label") or name).strip().lower()
     for cmd, needs, req in FILL_ORDER_GUARDS:
-        triggers = [i for i, p in enumerate(pairs) if str(p[0]).strip().lower() in needs]
-        if key != cmd or not triggers:
+        if key != cmd:
             continue
-        cur = [f for f in st.get("fields", []) if (f.get("label") or "") == req]
+        labels = [label(p[0]) for p in pairs]
+        triggers = [i for i, x in enumerate(labels) if x in needs]
+        if not triggers:
+            continue
+        cur = [f for f in fields if (f.get("label") or "") == req]
         if cur and str(cur[0].get("value") or "").strip():
             continue  # already set in the panel
-        if any(str(p[0]) == req for p in pairs[:triggers[0]]):
+        if req.lower() in labels[:triggers[0]]:
             continue  # set earlier in this fill, before the first trigger field
         raise BridgeError("%s: fill '%s' first (it is empty, or comes after %s in this fill). Typing %s before it "
                           "is set has crashed TBC." % (cmd, req, pairs[triggers[0]][0], "/".join(needs)))
@@ -1159,14 +1289,16 @@ def t_command_ui_fill(a):
     a: {"values": {label_or_id: value} or [[label_or_id, value], ...] (in order), "press": button to press
         afterwards, "scope": None | "dialog:<i>" | "pane:<title>", "stop_on_error": bool (default True),
         "wait_seconds": pause before inspecting after the press (default 1.0)}.
-    Steps: wait_idle -> guard_fill -> command_ui.fill inside TBC (types each value and tabs out so TBC validates
+    Steps: wait_idle -> guard_press (popups) -> guard_fill -> command_ui.fill inside TBC (types each value and tabs out so TBC validates
     it; re-reads every field afterwards because a later entry can reset an earlier one) -> FILL_SETTLE_S pause ->
     if a button was pressed, ui_after.
     Returns {"set": [{"field", "label", "requested", "now", "status", "warning"?}], "errors": [...],
-    "pressed"?: button text, "after"?: ui_after result}. The button is only pressed when no field failed.
+    "pressed"?: button text, "after"?: ui_after result}. The button is only pressed when no field failed; one that is
+    disabled is reported in "errors".
     Changes TBC: fields are typed into and the pressed button acts (e.g. Add, Apply, OK).
     """
     wait_idle()
+    guard_press(a.get("press"), a.get("scope"), force=a.get("force"))
     vals = a.get("values") or {}
     # Normalise to an ordered list of [label_or_id, value] pairs: order matters to TBC (see guard_fill), and the
     # skill tbc_api_basics notes that dicts parsed from JSON may not keep their order inside IronPython
@@ -1177,6 +1309,16 @@ def t_command_ui_fill(a):
     # let TBC finish redrawing live previews (rubber bands, highlights) before the next scripted step;
     # three graphics-module crashes happened during previews under fast scripted input
     time.sleep(FILL_SETTLE_S)
+    errs = r.get("errors") or []
+    if a.get("press") and len(errs) == 1 and errs[0].get("field") == a["press"] and "is disabled" in str(errs[0].get("error")):
+        # Every value went in, but the button was still off right after the last one: TBC enables some buttons only once
+        # it has looked at the entries, which it had time for now. Still off: the error stays
+        try:
+            r["pressed"] = run_ipy("command_ui", "click", {"button": a["press"], "scope": a.get("scope")}).get("pressed")
+            r["errors"] = []
+        except BridgeError as ex:
+            if "is disabled" not in str(ex):
+                raise
     if r.get("pressed"):
         r["after"] = ui_after(float(a.get("wait_seconds", 1.0)))
     return r
@@ -1186,26 +1328,37 @@ def t_command_ui_click(a):
     """Tool command_ui_click: press a button (or select a tab by its name) in the open panel or a popup.
 
     a: {"button": text or id, "scope": None | "dialog:<i>" | "pane:<title>", "wait_seconds": default 1.0}.
-    Waits for TBC to be idle, presses the button asynchronously inside TBC (so a popup it opens cannot block
-    the bridge), then reports what happened (ui_after). Returns {"pressed": text} or {"selected_tab": name},
+    Waits for TBC to be idle, checks a press in a popup (guard_press), presses the button asynchronously inside TBC
+    (so a popup it opens cannot block the bridge), then reports what happened (ui_after). Returns {"pressed": text} or {"selected_tab": name},
     plus "after". Changes TBC: whatever the button does.
     """
     wait_idle()
+    guard_press(a["button"], a.get("scope"))
     r = run_ipy("command_ui", "click", {"button": a["button"], "scope": a.get("scope")})
     r["after"] = ui_after(float(a.get("wait_seconds", 1.0)))
     return r
 
 
+def t_command_ui_close(a):
+    """Tool command_ui_close: close the open command panel, or every open command with all=true, once TBC is idle."""
+    wait_idle()
+    return run_ipy("command_ui", "close", a)
+
+
 def view_covered_by_other_app():
-    """Sample a grid of points over the view's screen area; if any top-level window there belongs to another
-    process, return a description (privacy: never screenshot other applications).
+    """If another application's window lies over TBC's view, return a description of it, else None (privacy: never
+    screenshot other applications).
 
     The screenshot copies pixels from the SCREEN (view.screenshot uses Graphics.CopyFromScreen), so anything
-    lying on top of TBC's view would be captured. This checks a 5 x 5 grid of points (5 %, 25 %, 50 %, 75 %,
-    95 % across and down the active view's screen rectangle) with WindowFromPoint and compares the owning
-    process of each window's root window with TBC's pid.
-    Returns None when every point shows a TBC window (also when not on Windows, or when TBC's pid is unknown
-    because the info file has none), else a short description of the first problem point. One bridge call (view.screen_rect); otherwise local Win32 calls only.
+    lying on top of TBC's view would be captured. Two checks, both in the coordinates TBC itself uses (on a display
+    scaled above 100 % this process would otherwise see other coordinates than TBC):
+      - a 5 x 5 grid of points (5 %, 25 %, 50 %, 75 %, 95 % across and down the view): the window there must be TBC's;
+      - every visible window above TBC's in the stacking order: none of another process may overlap the view (a
+        small window between the grid points). Up to 8 pixels are allowed: Windows gives windows an invisible border.
+        Windows that let clicks through (screen overlays) are skipped, as WindowFromPoint skips them, and so are
+        fully transparent ones.
+    Also None when not on Windows, or when TBC's pid is unknown (a manual connection). One bridge call
+    (view.screen_rect); otherwise local Win32 calls only.
     """
     if os.name != "nt":
         return None
@@ -1214,22 +1367,75 @@ def view_covered_by_other_app():
     u = ctypes.windll.user32
     rc = run_ipy("view", "screen_rect", {})
     pid = (read_info() or {}).get("pid")
+    if not pid:
+        return None
     # Declare HWND return types so window handles are not truncated to a C int
     u.WindowFromPoint.restype = W.HWND
     u.GetAncestor.restype = W.HWND
-    for fx in (0.05, 0.25, 0.5, 0.75, 0.95):
-        for fy in (0.05, 0.25, 0.5, 0.75, 0.95):
-            x = int(rc["left"] + rc["width"] * fx)
-            y = int(rc["top"] + rc["height"] * fy)
-            h = u.WindowFromPoint(W.POINT(x, y))
-            if not h:
-                return "nothing visible at %d,%d" % (x, y)  # no window at all there: also refuse the screenshot
-            p = W.DWORD()
-            # GetAncestor(h, 2) = GA_ROOT: the top-level window that contains the control under the point
-            u.GetWindowThreadProcessId(u.GetAncestor(h, 2) or h, ctypes.byref(p))
-            if pid and p.value != pid:
-                return "another application's window at %d%%,%d%% of the view" % (fx * 100, fy * 100)
-    return None
+
+    def owner(h):
+        """Process id of window h."""
+        p = W.DWORD()
+        u.GetWindowThreadProcessId(h, ctypes.byref(p))
+        return p.value
+
+    windows = []  # every visible top-level window, topmost first (the order EnumWindows gives)
+    proto = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+
+    def top(h, _):
+        """EnumWindows callback."""
+        if u.IsWindowVisible(h) and not u.IsIconic(h):
+            windows.append(h)
+        return True
+    u.EnumWindows(proto(top), 0)
+    mine = [h for h in windows if owner(h) == pid]
+    if not mine:
+        return "TBC's window is minimised or hidden"
+    old = None
+    try:
+        # Work in the DPI context of TBC's own window, so its rectangle and the points below mean the same place
+        u.GetWindowDpiAwarenessContext.restype = u.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        u.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        old = u.SetThreadDpiAwarenessContext(u.GetWindowDpiAwarenessContext(mine[-1]))
+    except AttributeError:
+        pass  # Windows before 10 1607 has no per-window DPI
+    try:
+        roots = set()
+        for fx in (0.05, 0.25, 0.5, 0.75, 0.95):
+            for fy in (0.05, 0.25, 0.5, 0.75, 0.95):
+                x = int(rc["left"] + rc["width"] * fx)
+                y = int(rc["top"] + rc["height"] * fy)
+                h = u.WindowFromPoint(W.POINT(x, y))
+                if not h:
+                    return "nothing visible at %d,%d" % (x, y)  # no window at all there: also refuse the screenshot
+                # GetAncestor(h, 2) = GA_ROOT: the top-level window that contains the control under the point
+                h = u.GetAncestor(h, 2) or h
+                if owner(h) != pid:
+                    return "another application's window at %d%%,%d%% of the view" % (fx * 100, fy * 100)
+                roots.add(h)
+        for h in windows:
+            if not roots:
+                break  # everything from here on lies below the windows that show the view
+            if h in roots:
+                roots.discard(h)
+                continue
+            if owner(h) == pid or u.GetWindowLongW(h, -20) & 0x80020 == 0x80020:  # WS_EX_LAYERED | WS_EX_TRANSPARENT
+                continue
+            cloaked = W.DWORD()  # DWMWA_CLOAKED: "visible" but not on screen (another desktop, a suspended store app)
+            ctypes.windll.dwmapi.DwmGetWindowAttribute(h, 14, ctypes.byref(cloaked), 4)
+            alpha, flags = W.BYTE(255), W.DWORD()
+            u.GetLayeredWindowAttributes(h, None, ctypes.byref(alpha), ctypes.byref(flags))
+            r = W.RECT()
+            if cloaked.value or (flags.value & 2 and alpha.value == 0) or not u.GetWindowRect(h, ctypes.byref(r)):  # 2 = LWA_ALPHA
+                continue
+            w = min(r.right, rc["left"] + rc["width"]) - max(r.left, rc["left"])
+            t = min(r.bottom, rc["top"] + rc["height"]) - max(r.top, rc["top"])
+            if w > 8 and t > 8:
+                return "another application's window over part of the view"
+        return None
+    finally:
+        if old:
+            u.SetThreadDpiAwarenessContext(old)
 
 
 def t_view(a):
@@ -1281,6 +1487,9 @@ def t_ui_grid(a):
     base = {"scope": a.get("scope"), "grid": a.get("grid")}
     if act == "read":
         return run_ipy("command_ui", "grid_read", dict(base, where=a.get("where"), limit=a.get("limit", 200)))
+    if act in ("set", "click"):
+        wait_idle()
+        guard_press(a["column"], a.get("scope"))
     if act == "set":
         # Read the target row(s) and find the column first: a dict row is used as grid_read's filter, an integer
         # row is picked out by its "_row" index (so read at least that many rows)
@@ -1329,7 +1538,8 @@ def t_tbc_dialogs(a):
     list:    dialogs_snapshot() - read-only.
     dismiss: safe_dismiss() - Cancel/Close/No/Abort only, otherwise X; license popups always X.
     click:   presses `button`. Any button other than Cancel/Close/No/Abort is refused while a license popup is
-             open, unless force=true (only if the user asked; licensing is the user's business). Tries the TBC
+             open, unless force=true (only if the user asked; licensing is the user's business), and any button of a
+             progress window (guard_press). Tries the TBC
              popup at `index` first and falls back to native dialogs when there is no such popup or button.
     fill:    command_ui_fill scoped to "dialog:<index>".
     file:    types `path` into a standard Open/Save dialog and presses Open/Save (native_dialogs set_file).
@@ -1342,22 +1552,19 @@ def t_tbc_dialogs(a):
         return {"actions": safe_dismiss()}
     if act == "click":
         btn = a["button"]
-        if not a.get("force") and btn.strip().lower() not in SAFE_BUTTONS:
-            # Conservative: refused if ANY open popup is a license popup, not only the one being clicked
-            lic = [x for x in dialogs_snapshot() if is_license_dialog(x)]
-            if lic:
-                raise BridgeError("Refusing to press '%s' on a license popup (%s). Use action=dismiss to back out; "
-                                  "only the user should change licensing." % (btn, lic[0].get("title")))
+        scope = "dialog:%d" % int(a.get("index", 0))
+        guard_press(btn, scope, native=bool(a.get("native")), force=a.get("force"))
         if a.get("native"):
             r = native_dialogs(click=btn)
         else:
             try:
-                r = run_ipy("command_ui", "click", {"button": btn, "scope": "dialog:%d" % int(a.get("index", 0))})
+                r = run_ipy("command_ui", "click", {"button": btn, "scope": scope})
             except BridgeError as ex:
                 # Matches command_ui's messages "No modal dialog #i is open" (_root) and "No button '...'"
                 # (_find_button): then try the standard Windows dialogs, which command_ui does not list
                 if "No modal dialog" not in str(ex) and "No button" not in str(ex):
                     raise
+                guard_press(btn, native=True, force=a.get("force"))
                 r = native_dialogs(click=btn)
         r["after"] = ui_after(float(a.get("wait_seconds", 1.0)))
         return r
@@ -1442,8 +1649,7 @@ def _compile_check(code):
                                        "transaction": False, "intent": "read"}, timeout=30)
         return "compiled OK in TBC's IronPython"
     except BridgeError as ex:
-        # "not running" / "not reachable" match bridge_endpoint's and call_bridge's no-bridge messages
-        if "not running" in str(ex) or "not reachable" in str(ex):
+        if ex.code in ("TBC.NOT_RUNNING", "TBC.CONNECTION_FAILED"):
             compile(code, "<script>", "exec")
             return "TBC not running: syntax checked with CPython only (IronPython 3.4 may still differ)"
         raise
@@ -1459,10 +1665,11 @@ def t_script(a):
     delete:     K.delete_script retires the script into scripts/_archive (not destroyed).
     save:       stamps the running TBC release (tbc_version), builds the script file with its JSON metadata
                 header, compile-checks the body (_compile_check) and saves it; overwriting bumps
-                script_version and archives the old file (knowledge.py). Returns the save result + "check".
+                script_version and archives the old file (knowledge.py). Returns the save result + "check". Refused
+                with TBC_MCP_ALLOW_PYTHON=0: a saved script is code the AI wrote.
     run:        binds `args` to the declared parameters (K.bind_args), prepends them as the dict `args`, and runs
                 the body through execute_python; mode "write" runs as one undo-able transaction that rolls back
-                on error, "read" without a transaction. Returns execute_python's {"stdout", "result"} plus
+                on error, "read" as a query (its transaction is always rolled back). Returns execute_python's {"stdout", "result"} plus
                 "script", "script_version", "args" and a "version_note" when the script was verified on other
                 TBC releases than the one running.
     Raises K.KnowledgeError (names, metadata, arguments) or BridgeError (TBC side).
@@ -1475,6 +1682,9 @@ def t_script(a):
     if act == "delete":
         return K.delete_script(a["name"])
     if act == "save":
+        if not ALLOW_PYTHON:
+            raise BridgeError("Saving scripts is turned off on this computer together with execute_python "
+                              "(TBC_MCP_ALLOW_PYTHON=0). Scripts that are already saved still run.", code="TBC.REFUSED")
         try:
             tbc_version()  # so build_script records the release actually running in tbc_versions
         except BridgeError:
@@ -1540,8 +1750,8 @@ def t_delete_entities(a):
     graphics-engine crashes on 2026-10-13, so it is no longer used.
 
     Tool delete_entities. a: {"serials": [int, ...], "allow_import_records": bool (only if the user asks)}.
-    Steps: find which serials exist -> refuse import records (FileProperties) unless allowed -> wait_idle ->
-    select them -> license check of "delete" -> pace_command -> run TBC's "delete" command -> 1 s + wait_idle
+    Steps: find which serials exist -> refuse import records (FileProperties) unless allowed -> wait_idle, no popup
+    open -> select them -> license check of "delete" -> pace_command -> run TBC's "delete" command -> 1 s + wait_idle
     -> check none are left -> clear the selection.
     Returns {"deleted": [serials], "not_found": [serials that did not exist], "method": ...}.
     Raises BridgeError when import records are included, or when objects survive the Delete command (the
@@ -1565,6 +1775,7 @@ def t_delete_entities(a):
             raise BridgeError("Refusing to delete import record(s) %s: on TBC 2026.10 that broke the next import. Delete the "
                               "imported data instead, or pass allow_import_records=true if the user asks." % types)
     wait_idle()
+    refuse_open_popups()
     # TBC's Delete command acts on the current selection, exactly as when the user presses the Delete key
     call_bridge("set_selection", {"serials": existing})
     check_license("delete")
@@ -1581,7 +1792,8 @@ def t_delete_entities(a):
     if left:
         ds = dialogs_snapshot()
         raise BridgeError("TBC's Delete command left %d of %d objects (serials %s). Popups: %s" % (
-            len(left), len(existing), left[:20], [(d.get("title"), d.get("message")) for d in ds]))
+            len(left), len(existing), left[:20], [(d.get("title"), d.get("message")) for d in ds]),
+            code="TBC.ERROR", outcome="failed")
     return {"deleted": existing, "not_found": missing, "method": "TBC Delete command (undo with Ctrl+Z)"}
 
 
@@ -1650,9 +1862,9 @@ def t_create_points(a):
 
     Tool create_points. a: {"points": [{"name"?, "easting", "northing", "elevation"?, "feature_code"?,
     "layer"?}], "start_id"?: int, "allow_duplicates": bool, "units": "display" | "meters"}.
-    IDs: names given by the caller are checked against the project (BridgeError if taken, unless
-    allow_duplicates); points without a name get consecutive numbers from start_id (also checked: BridgeError if
-    any is taken), else from the highest numeric point ID + 1 (the usual convention: plain numbers, descriptions in
+    IDs: names given by the caller are checked against the project and against each other (BridgeError if taken or
+    given twice, unless allow_duplicates); points without a name get consecutive numbers from start_id (also checked:
+    BridgeError if any is taken), else the free numbers from the highest numeric point ID + 1 (the usual convention: plain numbers, descriptions in
     Feature code; the job's practices may say more).
     Two paths:
       no feature codes at all -> the bridge's create_points API call: fast, one undo step.
@@ -1661,7 +1873,8 @@ def t_create_points(a):
                                  read-only through the API - tbc_api_basics). About 1 s per point. Layers are
                                  created first through the API; the panel is closed at the end.
     Returns the bridge result + "method", or for the panel path {"method", "created", "ids" (first 50),
-    "problems" (first 20 points with errors, popups or field messages)}.
+    "problems" (first 20 points with errors, popups or field messages), "stopped"? (TBC showed an error report or a
+    license popup: why no further point was entered)}.
     Changes TBC: creates points (and layers); the panel path also opens and closes a command and may dismiss popups.
     """
     pts = [dict(p) for p in a["points"]]
@@ -1671,10 +1884,16 @@ def t_create_points(a):
     if info["taken"] and not a.get("allow_duplicates"):
         raise BridgeError("Point ID(s) already exist: %s. Omit 'name' to get the next free numbers, or pass "
                           "allow_duplicates=true." % info["taken"][:20])
+    twice = sorted(set(n for n in wanted if wanted.count(n) > 1))
+    if twice and not a.get("allow_duplicates"):
+        raise BridgeError("Point ID(s) given more than once in this call: %s. Give each point its own ID, omit 'name' to "
+                          "get the next free numbers, or pass allow_duplicates=true." % twice[:20], code="TBC.INVALID_INPUT")
     nxt = int(a.get("start_id") or info["max_numeric"] + 1)
     auto = []
     for p in pts:
         if p.get("name") in (None, ""):
+            while not a.get("start_id") and str(nxt) in wanted:
+                nxt += 1  # another point of this call has that number as its name
             p["name"] = str(nxt)
             auto.append(p["name"])
             nxt += 1
@@ -1682,6 +1901,7 @@ def t_create_points(a):
         # Numbers counted up from an explicit start_id can run into existing points (from the highest ID + 1 they
         # can't): check them too, and refuse rather than silently skip, so the numbering stays what was asked for
         clash = call_bridge("execute_python", {"code": "args = %r\n" % auto + NEXT_ID_CODE, "transaction": False, "intent": "read"})["result"]["taken"]
+        clash += [n for n in auto if n in wanted and n not in clash]
         if clash:
             raise BridgeError("Point ID(s) %s already exist (numbering from start_id %s). Pick another start_id, omit it "
                               "to continue after the highest numeric ID (%d), or pass allow_duplicates=true."
@@ -1703,7 +1923,7 @@ def t_create_points(a):
     st = t_command_ui_open({"key": "addpoint"})
     if not st.get("command"):
         raise BridgeError("Create Point panel did not open: %s" % json.dumps(st)[:400])
-    made, problems = [], []
+    made, problems, stopped = [], [], None
     try:
         for p in pts:
             # Fields in the order a user would fill the Create Point panel; labels as shown on screen
@@ -1715,20 +1935,30 @@ def t_create_points(a):
                 vals.append(["Elevation", "%.4f" % (p["elevation"] * f)])
             r = t_command_ui_fill({"values": vals, "press": "Add", "wait_seconds": 0.4})
             after = r.get("after", {})
+            if after.get("tbc_error") or after.get("license_problem"):
+                problems.append({"point": p["name"], "after": after})
+                stopped = ("TBC reported an error at point %s, so no further point was entered. Tell the user, and check "
+                           "with list_points whether that point was made." % p["name"] if after.get("tbc_error") else
+                           "TBC showed a license popup at point %s, so no further point was entered." % p["name"])
+                break
             if r.get("errors") or after.get("dialogs") or after.get("field_status"):
                 problems.append({"point": p["name"], "errors": r.get("errors"), "after": after})
                 if after.get("dialogs"):
                     safe_dismiss(after["dialogs"])  # e.g. duplicate-ID warning -> No
             else:
                 made.append(p["name"])
+    except BridgeError as ex:
+        raise BridgeError("Stopped at point %s; %d of %d points were created before it%s. %s" % (
+            p["name"], len(made), len(pts), " (%s)" % ", ".join(made[:50]) if made else "", ex), code=ex.code, outcome=ex.outcome)
     finally:
-        # Leave TBC tidy even when a point failed half-way
-        try:
-            run_ipy("command_ui", "close", {})
-        except BridgeError:
-            pass
-    return {"method": "Create Point panel (feature codes)", "created": len(made), "ids": made[:50] + (["..."] if len(made) > 50 else []),
-            "problems": problems[:20]}
+        # Leave TBC tidy even when a point failed half-way; with an error report up everything stays for the user to see
+        if not (stopped and problems[-1]["after"].get("tbc_error")):
+            _close_pane()
+    r = {"method": "Create Point panel (feature codes)", "created": len(made), "ids": made[:50] + (["..."] if len(made) > 50 else []),
+         "problems": problems[:20]}
+    if stopped:
+        r["stopped"] = stopped
+    return r
 
 
 # ---------------------------------------------------------------------------
@@ -1876,6 +2106,15 @@ def t_import(a):
         raise BridgeError("That folder is in the suite's shared knowledge folder (job databases, backups, User "
                           "Knowledge), which is for reference only and never a source for importing. Ask the user "
                           "for the current source file in the job folder.")
+    files = a.get("files") or []
+    if act != "scan":
+        # Checked before the pane is opened, so a refusal leaves TBC untouched
+        if not a.get("confirm"):
+            raise BridgeError("Importing changes the project and TBC copies each file into the project folder. "
+                              "Check the importer shown for each file (action=scan), ask the user, then call again with confirm=true.",
+                              code="TBC.CONFIRM_NEEDED")
+        if not files:
+            raise BridgeError("files: list the file names to import (from action=scan)", code="TBC.INVALID_INPUT")
     t_command_ui_open({"key": "import"})
     done_ok = False
     try:
@@ -1887,12 +2126,6 @@ def t_import(a):
             st = run_ipy("import_export", "import_state", {})
         if act == "scan":
             return _with_saved_dates(st, folder)
-        if not a.get("confirm"):
-            raise BridgeError("Importing changes the project and TBC copies each file into the project folder. "
-                              "Check the importer shown for each file (action=scan), ask the user, then call again with confirm=true.")
-        files = a.get("files") or []
-        if not files:
-            raise BridgeError("files: list the file names to import (from action=scan)")
         # (DXF import was briefly on hold on 2026-10-14; the real cause was deleted import records - see
         # delete_entities - and a DXF import verified fine once that stopped.)
         st = run_ipy("import_export", "import_select", {"files": files})
@@ -1934,7 +2167,7 @@ _lic = {"profile": None, "checked": 0.0}
 
 
 def license_profile(refresh=False):
-    """The current license profile. Built when the MCP server starts, saved to
+    """The current license profile. Built once per server run, saved to
     %LOCALAPPDATA%\\TBC-MCP\\license\\<fingerprint>.json (this machine only, never in the repo).
     Profiles are keyed by a hash of the license key + licensed features; no user names or emails are stored.
 
@@ -2083,6 +2316,12 @@ result = {'exe': p, 'build': str(FileVersionInfo.GetVersionInfo(p).ProductVersio
 """
 
 
+def release_name(dv):
+    """A TBC release from the DisplayVersion of its install record: "26.10" -> "2026.10", "26.20.1" -> "2026.20.1" (two
+    digits, dot, digits, an optional service-pack number); any other format is kept as it is."""
+    return ("20" + dv) if re.match(r"^\d\d\.\d+(\.\d+)?$", dv) else dv
+
+
 def tbc_version(refresh=False):
     """{'release': '2026.10', 'build': '44.0.9666.28609'} of the running TBC. The build comes from the running exe;
     the release name (e.g. 26.10 -> 2026.10) from Windows' install record for that folder. Cached per server run.
@@ -2114,10 +2353,7 @@ def tbc_version(refresh=False):
                     name = winreg.QueryValueEx(sk, "DisplayName")[0]
                     loc = str(winreg.QueryValueEx(sk, "InstallLocation")[0]).rstrip("\\").lower()
                     if name.startswith("Trimble Business Center") and "help" not in name.lower() and loc == folder:
-                        dv = str(winreg.QueryValueEx(sk, "DisplayVersion")[0])
-                        # "26.10" -> "2026.10", "26.20.1" -> "2026.20.1" (two digits, dot, digits, an optional
-                        # service-pack number); any other format is kept as it is
-                        release = ("20" + dv) if re.match(r"^\d\d\.\d+(\.\d+)?$", dv) else dv
+                        release = release_name(str(winreg.QueryValueEx(sk, "DisplayVersion")[0]))
                 except OSError:
                     continue  # entries without DisplayName / InstallLocation are skipped
     except ImportError:
@@ -2157,8 +2393,11 @@ def t_bridge_status(a):
         r["version_warning"] = (
             "The bridge macro in TBC is %s and this MCP server is %s (made for bridge %s). Ask the user to install the "
             "macro that came with this server: close TBC, run install_macro.ps1 (it asks for admin rights), start TBC "
-            "and turn the AI connection on. Until then there is no session key, no AI permission level, no password, "
-            "no TBC MCP ribbon tab and no read-only queries." % (r.get("bridge_version"), SERVER_VERSION, BRIDGE_EXPECTED))
+            "and turn the AI connection on. %s" % (
+                r.get("bridge_version"), SERVER_VERSION, BRIDGE_EXPECTED,
+                "Until then there is no session key, no AI permission level, no password, no TBC MCP ribbon tab and no "
+                "read-only queries." if bv < (0, 3, 0) else
+                "It has fixes that keep a bad request from closing TBC and make the user's controls stricter."))
     elif bv[:2] > version_tuple(BRIDGE_EXPECTED)[:2]:
         r["version_warning"] = ("The bridge macro in TBC (%s) is newer than this MCP server expects (%s): update the MCP "
                                 "server to the same release and restart the AI app." % (r.get("bridge_version"), BRIDGE_EXPECTED))
@@ -2260,13 +2499,16 @@ def t_preferences(a):
     preferences.json, via knowledge.py).
 
     a: {"action": "list" (default) | "add" | "update" | "remove", "text", "topic", "id"}.
-    Local only, TBC is not touched. The preferences are appended to INSTRUCTIONS in every initialize answer
-    (handle -> K.prefs_text), so they reach every AI chat. Raises K.KnowledgeError for bad input.
+    Local only, TBC is not touched. The preferences reach every AI chat with the working_safely_in_tbc skill, or with
+    the first tool result when the AI didn't read it (briefing_for). Raises K.KnowledgeError for bad input.
     """
     act = a.get("action", "list")
     if act == "list":
-        return {"preferences": K.list_prefs(), "file": K.PREFS,
-                "note": "Built-in preferences ship with TBC MCP; the user's own are kept in 'file' and win over them."}
+        r = {"preferences": K.list_prefs(), "file": K.PREFS,
+             "note": "Built-in preferences ship with TBC MCP; the user's own are kept in 'file' and win over them."}
+        if K.prefs_problem():
+            r["problem"] = K.prefs_problem()
+        return r
     if act == "add":
         return K.add_pref(a["text"], a.get("topic"))
     if act == "update":
@@ -2357,11 +2599,11 @@ def t_execute_python(a):
     ribbon allows only at "Edit + Python".
     """
     if a.get("read_only"):
-        s = bridge_endpoint()
-        if version_tuple(s.get("bridgeVersion")) < (0, 3, 0):
-            raise BridgeError("read_only needs bridge %s or newer (this TBC runs %s, which can't roll the code back). "
+        bv = bridge_version(bridge_endpoint())
+        if version_tuple(bv) < (0, 3, 0):
+            raise BridgeError("read_only needs bridge 0.3.0 or newer (this TBC runs %s, which can't roll the code back). "
                               "Run it without read_only, or ask the user to install the new macro (install_macro.ps1, "
-                              "then restart TBC)." % (BRIDGE_EXPECTED, s.get("bridgeVersion") or "an older bridge"),
+                              "then restart TBC)." % (bv or "an older bridge"),
                               code="TBC.NEEDS_NEWER_BRIDGE")
         r = call_bridge("execute_python", {"code": a.get("code", ""), "transaction": True, "rollback": True,
                                            "intent": "query"})
@@ -2502,7 +2744,10 @@ def t_memory(a):
         if rec.get("action") == "unchanged":
             return rec  # already recorded: don't add the command note a second time either
         if a.get("command"):
-            K.add_command_note(a["command"], a["text"])
+            try:
+                K.add_command_note(a["command"], a["text"])
+            except K.KnowledgeError as ex:  # the lesson itself is saved
+                rec["command_note"] = "The lesson is saved, but not as a note on the command's panel: %s" % ex
         # Warn the AI when this lesson will turn on the confirm=true gate (check_known_danger)
         hit = [w for w in DANGER_WORDS if w in a["text"].lower()]
         if hit:
@@ -2682,7 +2927,9 @@ TOOLS = [
           "limit": {"type": "integer", "default": 200}, "offset": {"type": "integer", "default": 0}}),
      lambda a: call_bridge("list_entities", a), {"readOnlyHint": True}),
     # get_entity -> t_get_entity: bridge h_get_entity + effective linestring elevations (LINE_ELEV_CODE)
-    ("get_entity", "Inspect one object by serial number: all readable .NET properties, plus vertices for linestrings.",
+    ("get_entity", "Inspect one object by serial number: all readable .NET properties, plus vertices for linestrings. "
+     "'units' applies to the vertices only; the raw .NET properties are TBC's own values, in METERS whatever the "
+     "project's display units.",
      obj({"serial": {"type": "integer"}, "property_filter": {"type": "string", "description": "Only properties whose name contains this."},
           "units": UNITS}, ["serial"]),
      t_get_entity, {"readOnlyHint": True}),
@@ -2747,7 +2994,8 @@ TOOLS = [
      obj({"name": {"type": "string"}, "color": {"type": "string", "description": "HTML color, e.g. '#FF0000' or 'Red'."}}, ["name"]),
      lambda a: call_bridge("create_layer", a), {"readOnlyHint": False, "destructiveHint": False}),
     ("set_properties", "Set .NET properties on one or more objects, e.g. {\"Name\": \"EP\", \"Layer\": \"Edges\"}. "
-     "'Layer' accepts a layer name; '*Color' accepts HTML colors. Single undo step.",
+     "'Layer' accepts a layer name; '*Color' accepts HTML colors. Values go in as TBC stores them: lengths, heights and "
+     "elevations in METERS, not in the project's display units (convert first). Single undo step.",
      obj({"serial": {"type": "integer"}, "serials": {"type": "array", "items": {"type": "integer"}},
           "properties": {"type": "object"}}, ["properties"]),
      lambda a: call_bridge_watched("set_properties", a), {"readOnlyHint": False, "destructiveHint": True}),
@@ -2761,8 +3009,8 @@ TOOLS = [
     # save_project -> bridge h_save_project (TrimbleOffice.TheOffice.CurrentProject.Save(); writes the .vce)
     ("save_project", "Save the current TBC project to disk.",
      obj({}), lambda a: call_bridge("save_project"), {"readOnlyHint": False, "destructiveHint": True}),
-    # search_sdk_docs -> search_docs: offline, local XML files only; no TBC needed
-    ("search_sdk_docs", "Search the TBC SDK API docs (offline). 'query' is a regex matched against member ids like "
+    # search_sdk_docs -> search_docs: the Macros SDK's local XML files; without the SDK, ipy/api.py asks the running TBC
+    ("search_sdk_docs", "Search the TBC SDK API docs (the Macros SDK on this PC; without it, the running TBC is asked). 'query' is a regex matched against member ids like "
      "'T:Trimble.Vce.Coordinates.Point' or 'M:...Point.CreatePoint(...)'. Use with execute_python to do things the other tools can't.",
      obj({"query": {"type": "string"}, "kind": {"type": "string", "enum": ["type", "method", "property", "field", "event"]},
           "search_summaries": {"type": "boolean", "default": False, "description": "Also match summary text and show params/returns."},
@@ -2777,7 +3025,7 @@ FIELD_VALUES = {"description": "Fields to fill, IN ORDER. Either an object {labe
                                "[label_or_id, value] pairs. Match by the on-screen label (e.g. 'Northing', 'Point ID') "
                                "or the field id from command_ui_inspect. Type values as a user would (display units). Object-picker fields "
                                "(kind entity): pass {\"serial\": n} or an integer serial to link an existing object; any "
-                               "string (e.g. a point ID like \"4700486\") is typed as text for TBC to interpret. "
+                               "string (e.g. a point ID like \"10500\") is typed as text for TBC to interpret. "
                                "Checkboxes take true/false; dropdowns take the option text.",
                 "type": ["object", "array"]}
 
@@ -2802,7 +3050,8 @@ TOOLS += [
      t_command_ui_inspect, {"readOnlyHint": True}),
     # command_ui_fill -> t_command_ui_fill: idle wait, field-order guard, command_ui.fill, settle pause, ui_after
     ("command_ui_fill", "Fill fields in the open command panel like a user (types the value, then tabs out so TBC "
-     "validates it), optionally press a button (e.g. 'Add', 'Apply', 'OK') afterwards. Returns each field's value as "
+     "validates it), optionally press a button (e.g. 'Add', 'Apply', 'OK') afterwards; a disabled button is reported in "
+     "errors, not pressed. Number boxes take only numbers; text replaces what a box holds. Returns each field's value as "
      "TBC now shows it plus what happened after the press (popups, status messages). Verify results with read tools.",
      obj({"values": FIELD_VALUES, "press": {"type": "string", "description": "Button text or id to press after filling."},
           "scope": {"type": "string"}, "stop_on_error": {"type": "boolean", "default": True},
@@ -2829,7 +3078,7 @@ TOOLS += [
     # ui_grid -> t_ui_grid: command_ui grid_read / grid_set / grid_click (checkboxes are toggled by a real click)
     ("ui_grid", "Work with tables (grids) inside TBC panels and panes, e.g. the Layer Manager "
      "(scope='pane:Layer Manager', opened with run_command layermanager). action=read lists columns and rows; "
-     "set edits a cell (text, checkbox, dropdown) through the grid's normal editing; click delivers a genuine mouse "
+     "set edits a cell (text, checkbox, dropdown) through the grid's normal editing (read-only cells are refused); click delivers a genuine mouse "
      "click to one cell (for icon cells such as Layer Manager's red-X Delete column). Rows are matched by column "
      "values, e.g. row={\"LayerName\": \"MY_LAYER\"}, and must match exactly one row. Ask the user before deleting.",
      obj({"action": {"type": "string", "enum": ["read", "set", "click"], "default": "read"},
@@ -2841,15 +3090,15 @@ TOOLS += [
           "value": {"description": "set: new value."}, "limit": {"type": "integer", "default": 200},
           "wait_seconds": {"type": "number", "default": 1.0}}),
      t_ui_grid, {"readOnlyHint": False, "destructiveHint": True}),
-    # command_ui_close -> command_ui.close directly (CloseCommand / CloseAll on TBC's command host); no idle wait
+    # command_ui_close -> t_command_ui_close: idle wait, then command_ui.close (CloseCommand / CloseAll on TBC's command host)
     ("command_ui_close", "Close the open command panel (all=true closes every open command).",
      obj({"all": {"type": "boolean", "default": False}}),
-     lambda a: run_ipy("command_ui", "close", a), {"readOnlyHint": False, "destructiveHint": False}),
+     t_command_ui_close, {"readOnlyHint": False, "destructiveHint": False}),
     # tbc_dialogs -> t_tbc_dialogs: TBC popups (command_ui) and standard Windows dialogs (native_dialogs, Win32
     # from this process); safe_dismiss for action=dismiss; non-cancel buttons refused while a license popup is open
     ("tbc_dialogs", "List popups/message boxes TBC is showing (message text + buttons), click a button in one "
      "(e.g. 'Yes', 'No', 'OK'), fill fields in a dialog, or action=dismiss to back out safely (only presses "
-     "Cancel/Close/No, otherwise closes with X; license popups are always closed with X). Never press buttons on "
+     "Cancel, else Close, Abort or No, otherwise closes with X; license popups are always closed with X). Never press buttons on "
      "license popups other than to back out - licensing is the user's business.",
      obj({"action": {"type": "string", "enum": ["list", "click", "fill", "dismiss", "file"], "default": "list",
                      "description": "file: type 'path' into a standard Open/Save dialog's File name box and press Open/Save."},
@@ -2877,8 +3126,8 @@ TOOLS += [
     # tbc_script -> t_script: saved scripts; save compile-checks in TBC's IronPython, run executes in TBC
     # (mode=write as one undo step). destructiveHint because a run can change the project.
     ("tbc_script", "Saved, reusable IronPython scripts that run inside TBC with typed parameters (available to the "
-     "script as the dict `args`; same globals as execute_python). mode='read' runs without a transaction, 'write' "
-     "runs as one undo step that rolls back on error. Save a script once something works and is likely to be needed "
+     "script as the dict `args`; same globals as execute_python). mode='read' runs as a query (always rolled back), "
+     "'write' runs as one undo step that rolls back on error. Save a script once something works and is likely to be needed "
      "again; scripts are compile-checked on save. Destructive scripts should take a dry_run boolean defaulting to true.",
      obj({"action": {"type": "string", "enum": ["list", "read", "save", "run", "delete"], "default": "list"},
           "name": {"type": "string"}, "description": {"type": "string"},
@@ -2945,10 +3194,10 @@ TOOLS += [
           "limit": {"type": "integer", "default": 15}, "max_chars": {"type": "integer", "default": 6000}}),
      t_help, {"readOnlyHint": True}),
     # --- The user's rules and memory (local files only) ---
-    # tbc_preferences -> t_preferences: built-in knowledge/preferences.json + the learned one, appended to
-    # INSTRUCTIONS at initialize
-    ("tbc_preferences", "The user's standing rules for working in TBC (how they want things done). They are sent to "
-     "every AI in this server's instructions, so they apply in every chat. action=add when the user states a lasting "
+    # tbc_preferences -> t_preferences: built-in knowledge/preferences.json + the learned one, handed out with the
+    # working_safely_in_tbc skill (K.knowledge_briefing)
+    ("tbc_preferences", "The user's standing rules for working in TBC (how they want things done). They come with the "
+     "skill working_safely_in_tbc and apply in every chat. action=add when the user states a lasting "
      "preference ('always...', 'from now on...', 'I want...'); update/remove when they change their mind; list to "
      "review. Three kinds of knowledge, three tools: how to drive TBC -> tbc_memory / tbc_skills / this tool; facts "
      "about this job -> tbc_project_notes; engineering practice true on every job (design or survey standards, "
@@ -2975,63 +3224,38 @@ TOOLS += [
     # shared with Civil 3D MCP and Project Analyzer (PROJECT_KNOWLEDGE_DIR). The description embeds
     # P.REFERENCE_FORMATS; tests/test_project_knowledge.py checks its wording. TBC is only asked for the open
     # project's path.
-    ("tbc_project_notes", "Everything about ONE job, from the project database SHARED with Civil 3D MCP and Project "
-     "Analyzer (one SQLite database per job: Project Analyzer reads every file of the job folder into it - text, "
-     "details, references, people, timeline, problems to check - and every tool adds the facts it learns). A job is "
-     "matched by folder: the open .vce belongs to the job whose folder contains it. A short overview comes back with "
-     "project_info and the first code or panel result of a session. "
-     "READ: overview (start here: key facts, newest facts, open questions, rules, high checks, people, practices); "
-     "search (query: words or codes such as MH-3, 12+50, C-104, RFI 12 - searches the text of every document and the "
-     "facts); file (file: id or path in the job folder - details, summary, references, facts citing it, its text); "
-     "entity (name: a person, structure, station, sheet or document number - its files, events, stories and facts); "
-     "timeline (optional from / to dates); latest (name: a file name or path, optional near: words about its folder - "
-     "the newest version of that file and the older ones, from Project Analyzer's version list); checks (problems "
-     "Project Analyzer found to check, high first; optional severity, kind, limit); changes (requirement changes the "
-     "documents announce and files changed in the job folder, newest first; optional since date - default the last 30 "
-     "days - and file); list (folders and current facts, each with 'by': tbc, civil3d or "
-     "project-analyzer); files / read (the USER'S OWN DOCUMENTS for this job in its User Knowledge folder: proposal "
-     "guidelines, requirements for the building type, standards, code books - read, offset continues a long one; "
-     "overview lists them and search covers them; follow one when it applies and name it, and tell the user when it "
-     "conflicts with a fact or the project). "
-     "JOB LESSONS: this job's own lessons (how this job does a deliverable, the user's method and decisions for it), "
-     "Markdown documents in its Job Lessons folder, shared with Civil 3D MCP: lessons lists them; lesson_read (file: its "
-     "name; optional offset, max_chars) returns one; lesson_write (file: a plain name such as 'Daily field import.md'; "
-     "content: the whole document) creates or replaces one (the old version is kept). Read the ones that apply before "
-     "working on the job. When the user wants a lesson or method kept for this job only, write a job lesson (one "
-     "document per topic, updated rather than added to in pieces; ask first), not facts in the database and not the "
-     "User Knowledge folder, and don't also make a general lesson or skill unless the user asks. "
-     "Use them: the user asks about an RFI, change order or submittal -> entity or search for it; about a structure, "
-     "station or sheet -> entity; before relying on an amount, revision or sheet that might be in dispute -> checks "
-     "and search; the user names a file to use or copy from -> the one open in TBC, else latest (and confirm with the user it is current); 'what changed?' -> "
-     "changes. REFERENCE ONLY: the database is a snapshot of the job's files as of the last Project Analyzer run, for "
-     "finding and understanding things; never use its coordinates, elevations, points, stations, quantities or text as "
-     "data for editing or importing - take those from the current source file the user names, or ask which file is "
-     "current (every read answer repeats this as reference_only). PATHS: a job can have more than one folder; a path "
-     "starting with <job folder: NAME>\\ is in that other folder of the job (file and locate give its place on this "
-     "computer), one starting with <outlook>\\ is an email read from Outlook (no file on disk), <user knowledge>\\ the "
-     "user's own documents. Reads never change the database; when it is busy (a long Project Analyzer run) or damaged the answer "
-     "says so and what to do - pass that on, don't retry in a loop. "
-     "WRITE (ask the user first): link (project, optional folder; default the open .vce's folder) creates the job's "
-     "database or adds a folder to it - link to the existing name when Civil 3D or the analyzer already know the job; "
-     "unlink (project, folder) drops a folder TBC linked; add (note; optional topics, date, key, confidence, "
-     "supersedes, source) / update (id, note) / remove (id) - only facts TBC wrote can be updated or removed (remove "
-     "retires them); correct another tool's fact by adding one with supersedes=<its id>. "
-     "WRITING A FACT: one statement, one line, about THIS job only (how TBC works -> tbc_memory; practice true on every "
-     "job -> tbc_practices), in the suite's reference formats so Project Analyzer ties it to the same items in "
-     "documents and drawings: " + P.REFERENCE_FORMATS + ". Its source is recorded for you (the open TBC project, or "
-     "source='user' when the user said it); topics name what it is about, e.g. ['structure:MH-3', 'person:John "
-     "Smith']. Never put license details, licensee or company names from the TBC license, user-profile paths or tokens "
-     "in a fact (they are refused). "
-     "COPIED FOLDERS: a job folder is usually a copy of a project from another drive or server, so paths written in its "
-     "files - a TBC project's imported files, linked images and data sources - point at the original location. locate "
-     "(path, as TBC or a file shows it) says where that file is in the copy, from the references Project Analyzer "
-     "found, then the job's original locations; it returns the status (found, found by name, ambiguous, missing, "
-     "translated, not known), the absolute path and the path relative to the job folder, and for a missing file where "
-     "it should be. When TBC reports a missing or unresolved file, or a path the user mentions doesn't exist, use "
-     "locate BEFORE telling the user it's missing (and an existing path isn't necessarily the right file). 'not known' "
-     "means ask the user where the original folder was - never guess. When you find or fix a reference (e.g. the user "
-     "relinks an imported file), offer to record it as a fact, e.g. 'Imported file P:\\Jobs\\1234\\Survey\\CP.job is "
-     "Survey\\CP.job in the copy'. Kept only on this computer.",
+    ("tbc_project_notes", "Everything about ONE job, from the project database SHARED with Civil 3D MCP and Project Analyzer "
+     "(Project Analyzer reads every file of the job folder into it; every tool adds the facts it learns). The open .vce "
+     "belongs to the job whose folder contains it. "
+     "REFERENCE ONLY: a snapshot of the job's files for finding and understanding things. Never use its coordinates, "
+     "elevations, points, stations, quantities or text as data to edit or import: take those from the current source "
+     "file the user names, or ask which file is current. "
+     "READ: overview (start here: key facts, open questions, rules, high checks, people, the user's documents, job "
+     "lessons); search (query: words or codes such as MH-3, 12+50, C-104, RFI 12, in every document and fact); file (one "
+     "document: details, summary, references, text); entity (name: a person, structure, sheet, RFI, change order or "
+     "submittal, with its files, events and facts); timeline (from / to); latest (name: the newest version of a file and "
+     "the older ones; confirm with the user it is current); checks (problems to check; look before relying on an amount, "
+     "revision or sheet that may be in dispute); changes (what changed, the last 30 days unless since); list (folders "
+     "and facts, each with 'by'); files / read (the USER'S OWN DOCUMENTS for this job in its User Knowledge folder: "
+     "requirements, standards; follow one when it applies and name it, and say when it conflicts with a fact or the project). "
+     "JOB LESSONS (Markdown in the job's Job Lessons folder: how this job does a deliverable, the user's method and "
+     "decisions): lessons, lesson_read, lesson_write (the whole document; the old version is kept). Read the ones that "
+     "apply before working on the job. A method the user wants kept for this job only goes here (one document per topic; "
+     "ask first), not into facts, the User Knowledge folder or a general lesson. "
+     "LOCATE: a job folder is usually a copy, so paths inside its files point at the original location. When TBC reports "
+     "a missing file, or a path doesn't exist, run locate (path as shown) BEFORE telling the user it's missing: it gives "
+     "the status, the place in the copy, or where a missing file should be. 'not known': ask the user where the original "
+     "folder was, never guess. Offer to record a reference you fixed as a fact. "
+     "PATHS: <job folder: NAME>\\ is another folder of the job, <outlook>\\ an email (no file on disk), <user knowledge>\\ "
+     "the user's own documents. When the database is busy or damaged the answer says what to do: pass that on, don't "
+     "retry in a loop. "
+     "WRITE (ask the user first): link (project, optional folder, default the open .vce's; use the existing name when "
+     "another tool knows the job); unlink; add (note); update / remove (only facts TBC wrote; remove retires them); correct "
+     "another tool's fact by adding one with supersedes=<its id>. "
+     "A FACT is one line about THIS job only (how TBC works -> tbc_memory; practice on every job -> tbc_practices), in the "
+     "suite's reference formats: " + P.REFERENCE_FORMATS + ". topics name what it is about, e.g. ['structure:MH-3', "
+     "'person:John Smith']; its source is recorded for you (source='user' when the user said it). Never put license "
+     "details, licensee or company names from the license, user-profile paths or tokens in a fact (they are refused).",
      obj({"action": {"type": "string", "enum": list(PROJECT_ACTIONS), "default": "list"},
           "project": {"type": "string", "description": "Job name; omit to use the job the open TBC project belongs to."},
           "query": {"type": "string", "description": "search: words or codes (MH-3, 12+50, C-104, RFI 12)."},
@@ -3067,8 +3291,8 @@ TOOLS += [
     # tbc_practices -> t_practices: practices.py, <shared>\practices.json shared by the whole suite
     ("tbc_practices", "Good practices shared by Project Analyzer, Civil 3D MCP and TBC MCP: engineering and company "
      "practice that doesn't depend on a program and holds on every job ('storm pipe minimum slope 0.5%', 'label "
-     "structures MH-n', 'survey in NAD83 Illinois East'). They are listed in this server's instructions at the start "
-     "of every chat. action=list / search (query) to look them up; add (text, optional topics) when the user states "
+     "structures MH-n', 'survey in NAD83 Illinois East'). They come with the skill working_safely_in_tbc. "
+     "action=list / search (query) to look them up; add (text, optional topics) when the user states "
      "such a practice - ask the user first; update (id, text and/or topics) / remove (id) only practices TBC added "
      "(source 'tbc'; remove retires it). Not for how to drive TBC (tbc_memory, tbc_preferences) and not for one job's "
      "facts (tbc_project_notes): a practice naming a job, its folders or files is refused.",
@@ -3090,10 +3314,11 @@ if ALLOW_PYTHON:
         "Predefined: project/prj (Trimble.Vce.Core.Components.Project), wv (WorldView), clr, TbcPoint, Point3D, Layer, "
         "Project, Model3D, GlobalSelection, TrimbleOffice, TransactMethodCall, Client, LinearType, jsonable, "
         "bridge (helpers: bridge.walk(wv), bridge.summarize(prj,o), bridge.lookup(prj,serial), bridge.factor(prj)). "
-        "Coordinates are stored in meters; Point3D X=easting, Y=northing. print() output is returned; assign `result` "
-        "to return data. By default runs in one undo-able transaction that rolls back on error. "
+        "Everything is in METERS here, not display units; Point3D X=easting, Y=northing. print() output is returned; "
+        "assign `result` to return data. By default runs in one undo-able transaction that rolls back on error. "
         "read_only=true: a query - the transaction is always rolled back, so nothing is kept (use it to look things "
-        "up; it runs at every AI permission level). Without it the code may change the project, which the user "
+        "up; it runs at every AI permission level). What can't be rolled back is refused in a query: .Save, .SaveAs, "
+        "TBC commands, .Commit, work queued for later. Without it the code may change the project, which the user "
         "allows only at 'Edit + Python' on the TBC MCP ribbon tab. "
         "IronPython 3.4: avoid f-strings; use clr.GetClrType(T) for typeof.",
         obj({"code": {"type": "string"}, "transaction": {"type": "boolean", "default": True},
@@ -3125,8 +3350,10 @@ INSTRUCTIONS = "\n".join([
     "The user sets what you may do on the TBC MCP ribbon tab (AI Permissions). A refusal coded TBC.PERMISSION_DENIED "
     "or TBC.PAUSED is their decision: don't work around it; say what you would do and ask them. A failed call says "
     "whether it ran (outcome): after 'unknown', check the project before anything else, never just resend.",
-    "Coordinates are in the project's display units (project_info); objects are identified by the integer 'serial'. "
-    "Every change is one undo step in TBC.",
+    "Coordinates are in the project's display units (project_info), but raw object properties (get_entity, "
+    "set_properties) and execute_python are in METERS. Objects are identified by the integer 'serial'. A change through "
+    "a dedicated tool is one undo step in TBC; each press in a command panel is its own (create_points with feature "
+    "codes: one per point).",
     "Workflow: tbc_skills action=search first (skills, saved scripts, lessons, remembered panels); prefer a dedicated "
     "tool or a saved script; for what only a TBC command can do: command_ui_open, read the fields, command_ui_fill in "
     "the order a user would, check 'after' for popups (tbc_dialogs), verify with the read tools, command_ui_close. "
@@ -3193,23 +3420,24 @@ def result_text(value):
 _briefing = {"read": False, "sent": False}
 
 
-def with_briefing(name, value):
-    """Add the user's preferences, practices and own skills ("for_this_user") to the first tool result of a chat
-    whose AI hasn't read working_safely_in_tbc yet. The instructions tell it to read the skill first, but whether an
-    AI does can't be relied on (Civil 3D MCP's experience: what reliably reached the AI was what came with tool
-    results), so the user's rules come along once either way. Only dict results; never raises."""
+def briefing_for(name, value):
+    """The user's preferences, practices and own skills ("for_this_user") to add to the first tool result of a chat
+    whose AI hasn't read working_safely_in_tbc yet, else {}. The instructions tell it to read the skill first, but
+    whether an AI does can't be relied on (Civil 3D MCP's experience: what reliably reached the AI was what came with
+    tool results), so the user's rules come along once either way. Only dict results; never raises."""
     if _briefing["read"] or _briefing["sent"] or not isinstance(value, dict) or name == "tbc_skills":
-        return
+        return {}
     try:
         brief = K.knowledge_briefing()
     except Exception:
         brief = ""
     _briefing["sent"] = True
-    if brief:
-        value["for_this_user"] = brief
-        value["read_first"] = ("You haven't read the skill '%s' in this chat: read it now (tbc_skills action=read) for "
-                               "the full rules. The user's preferences and the suite's practices are in "
-                               "for_this_user." % BRIEFING_SKILL)
+    if not brief:
+        return {}
+    return {"for_this_user": brief,
+            "read_first": ("You haven't read the skill '%s' in this chat: read it now (tbc_skills action=read) for "
+                           "the full rules. The user's preferences and the suite's practices are in "
+                           "for_this_user." % BRIEFING_SKILL)}
 
 
 def error_result(name, tool, args, rid, code, message, outcome, t0):
@@ -3236,8 +3464,7 @@ def handle(msg):
     """Answer one decoded JSON-RPC message; returns the "result" value (None for notifications).
 
     initialize -> protocol version (the client's if supported, else the newest in SUPPORTED_PROTOCOLS),
-                  capabilities (tools only; the list never changes at runtime), serverInfo, and INSTRUCTIONS
-                  followed by the user's preferences.
+                  capabilities (tools only; the list never changes at runtime), serverInfo, and build_instructions().
     ping       -> {}.
     tools/list -> every TOOLS entry as {name, description, inputSchema, annotations}.
     tools/call -> runs the handler with the call's arguments. The result becomes one text content block
@@ -3281,9 +3508,12 @@ def handle(msg):
             value = t[3](args)
             # Internal key, not part of the text result: the PNG to attach (tbc_view screenshot)
             img = value.pop("_image_path", None) if isinstance(value, dict) else None
-            # An answer too big to send at once is cut, and kept for tbc_report (answers.fit)
-            with_briefing(name, value)
-            value = A.fit(name, value)
+            # An answer too big to send at once is cut, and kept for tbc_report (answers.fit). The user's rules are
+            # added after that, so they are never what gets cut
+            extra = briefing_for(name, value)
+            value = A.fit(name, value, reserve=A.size_of(extra))
+            if extra:
+                value.update(extra)
             content = [{"type": "text", "text": result_text(value)}]
             if img:
                 import base64
@@ -3297,9 +3527,11 @@ def handle(msg):
             return error_result(name, t, args, rid, code, str(ex), getattr(ex, "outcome", None), t0)
         except Exception as ex:
             # Anything else (KeyError for a missing argument, ValueError, OSError ...): still a tool error, not a
-            # protocol error, so the server keeps running and the AI sees what went wrong
-            code = "TBC.INVALID_INPUT" if isinstance(ex, (KeyError, TypeError, ValueError)) else "TBC.ERROR"
-            return error_result(name, t, args, rid, code, "%s: %s" % (type(ex).__name__, ex), None, t0)
+            # protocol error, so the server keeps running and the AI sees what went wrong. After a change was already
+            # carried out it says nothing about the arguments, and the change stays
+            wrote = A.write_sent()
+            code = "TBC.INVALID_INPUT" if isinstance(ex, (KeyError, TypeError, ValueError)) and not wrote else "TBC.ERROR"
+            return error_result(name, t, args, rid, code, "%s: %s" % (type(ex).__name__, ex), "unknown" if wrote else None, t0)
     if method in ("resources/list", "prompts/list"):
         return {method.split("/")[0]: []}  # {"resources": []} / {"prompts": []}
     raise RpcError(-32601, "Method not found: %s" % method)

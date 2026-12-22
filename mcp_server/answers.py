@@ -11,10 +11,11 @@ OUTCOME (every failed tool call carries one)
                by the bridge before running.
   failed       TBC answered with an error while doing the change. Work done through the API runs in one undo
                step that is rolled back on error; a command panel's Apply may have done part of its work.
-  unknown      no answer came back (timeout, connection lost) after a change was sent: check the project before
+  unknown      no answer came back (timeout, connection lost) after a change was sent, or the call stopped at a later
+               step (a refusal, a check that failed) after an earlier one was carried out: check the project before
                anything else, never just resend.
-  The server decides it per call: did the call send a request that can change the project (track_write), and what
-  code the error carries.
+  The server decides it per call: did TBC accept a request of this call that can change the project (track_write; one
+  the bridge refused is taken off again with untrack_write), and what code the error carries.
 
 FAILURE ADVICE (added to an error result as a second text block)
   - outcome unknown -> "may still have run" note
@@ -56,38 +57,59 @@ _state = threading.local()
 
 
 def start_call():
-    """Reset the per-call record at the start of a tool call (one call at a time runs on the worker thread)."""
-    _state.write_sent = False
-    _state.request_id = uuid.uuid4().hex[:12]
-    return _state.request_id
+    """Start a new per-call record at the start of a tool call (one call at a time runs on the worker thread)."""
+    _state.call = {"request_id": uuid.uuid4().hex[:12], "writes": set()}
+    return _state.call["request_id"]
 
 
-def track_write():
-    """Note that this call has sent a request that can change the TBC project."""
-    _state.write_sent = True
+def current_call():
+    """This thread's per-call record (None outside a tool call), to hand to a helper thread with join_call."""
+    return getattr(_state, "call", None)
+
+
+def join_call(call):
+    """Make this (helper) thread work on another thread's call: what it sends counts for that call's outcome."""
+    _state.call = call
+
+
+def track_write(rid="write"):
+    """Note that this call has sent a request (its id `rid`) that can change the TBC project."""
+    if current_call() is None:
+        start_call()
+    current_call()["writes"].add(rid)
+
+
+def untrack_write(rid):
+    """The bridge refused request `rid` before doing anything: it doesn't count as a change."""
+    if current_call() is not None:
+        current_call()["writes"].discard(rid)
 
 
 def write_sent():
-    return bool(getattr(_state, "write_sent", False))
+    return bool((current_call() or {}).get("writes"))
 
 
 def request_id():
-    return getattr(_state, "request_id", None)
+    return (current_call() or {}).get("request_id")
 
 
 def outcome_of(code, explicit=None):
-    """not_started / failed / unknown for a failed call with this error code (see the module docstring)."""
-    if explicit:
+    """not_started / failed / unknown for a failed call with this error code (see the module docstring).
+
+    explicit: what the raiser knows. "not_started" is only ever about the request that failed, so after an earlier
+    request of the same call was carried out the call as a whole is unknown."""
+    if explicit in ("failed", "unknown"):
         return explicit
-    if code in NOT_STARTED_CODES or not write_sent():
+    if not write_sent():
         return "not_started"
-    if code in ("TBC.TIMEOUT", "TBC.CONNECTION_LOST", "TBC.CANCELLED"):
+    if explicit == "not_started" or code in NOT_STARTED_CODES or code in ("TBC.TIMEOUT", "TBC.CONNECTION_LOST",
+                                                                         "TBC.CANCELLED"):
         return "unknown"
     return "failed"
 
 
 OUTCOME_TEXT = {
-    "unknown": "Outcome unknown: TBC gave no answer, so the change may or may not be in the project. Before doing "
+    "unknown": "Outcome unknown: the change may or may not be in the project, or only part of it. Before doing "
                "anything else, check with bridge_status and the read tools (list_points, get_entity, tbc_dialogs), "
                "and never simply resend this call.",
     "failed": "TBC reported this failure while making the change. Changes made through the API are one undo step "
@@ -316,16 +338,17 @@ class ReportStore(object):
 REPORTS = ReportStore()
 
 
-def fit(tool, value):
+def fit(tool, value, reserve=0):
     """The answer to send for `value`: unchanged when it fits, else a cut copy wrapped with a note and the report id
-    to page the rest from. Answers of KEEP_BYTES or more are kept either way (the AI may want to page them)."""
+    to page the rest from. Answers of KEEP_BYTES or more are kept either way (the AI may want to page them).
+    reserve: bytes to leave free for what is added to the answer afterwards (the user's rules, with_briefing)."""
     if not isinstance(value, (dict, list)):
         return value
     n = size_of(value)
     rid = REPORTS.put(tool, value, n) if n >= KEEP_BYTES else None
-    if n <= MAX_INLINE_BYTES:
+    if n <= MAX_INLINE_BYTES - reserve:
         return value
-    trimmed, cut = trim_to_budget(value, int(MAX_INLINE_BYTES * 0.85))
+    trimmed, cut = trim_to_budget(value, max(4096, int(MAX_INLINE_BYTES * 0.85) - reserve))
     where = ", ".join("%s (%d of %d)" % (c["path"], c["kept"], c["total"]) for c in cut) or "long values"
     note = ("This answer is %d KB, more than is sent at once (%d KB). These were cut to their first items: %s. "
             % (n // 1024, MAX_INLINE_BYTES // 1024, where))

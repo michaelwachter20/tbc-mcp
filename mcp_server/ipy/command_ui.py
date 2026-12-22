@@ -37,8 +37,8 @@ HOW IT IS INVOKED
 
 ACTIONS (ARGS -> result)
     state         {scope, include_hidden=False, include_text=True}
-                  -> {"modal_dialogs": [{index, title, type}], "open_command": key or None,
-                      "panes": [{title, open}],
+                  -> {"modal_dialogs": [{index, title, type, wpf}], "open_command": key or None,
+                      "calculating": bool (TBC is in its calculate loop), "panes": [{title, open}],
                       and, when the scope resolves to something:
                       "command": {key, caption} | "pane": {title, control} plus "grids" | "dialog": {title},
                       "fields": [field description], "buttons": [{id, text, enabled?}],
@@ -48,7 +48,7 @@ ACTIONS (ARGS -> result)
     fill          {scope, values, press=None, stop_on_error=True}
                   values = ordered list of [label_or_id, value] pairs (preferred) or a dict.
                   -> {"set": [{field, label, requested, now, status, warning?}], "errors": [{field, error}],
-                      "pressed": button text (only if press was given and there were no errors)}
+                      "pressed": button text (only if press was given, there were no errors and the button is enabled)}
     click         {scope, button}  -> {"pressed": text} or {"selected_tab": name} (a tab header was named)
     close         {all=False}      -> {"closed": command key or None}
     license       {keys: [...]}    -> {key: {"exists": False} | {"exists": True, "licensed": True/False/None,
@@ -78,8 +78,8 @@ WINFORMS VS WPF
 HOW FIELDS ARE IDENTIFIED
     kind   what the field holds: text, entity (object picker), bool (check box), radio, choice (drop-down),
            number (NumericUpDown), list (list box / checkbox list), ultra (Infragistics editor).
-    label  WinForms: a check box's / radio button's own text, otherwise the nearest visible Label to the left of
-           (or above) the field, found by screen geometry (_label_in). WPF: the text of the closest preceding
+    label  WinForms: a check box's / radio button's own text, otherwise the nearest visible Label (or Infragistics
+           UltraLabel) to the left of (or above) the field, found by screen geometry (_label_in). WPF: the text of the closest preceding
            TextBlock/Label in tree order.
     id     the control's Name (the composite wrapper's, else the inner control's), else the label or kind with
            spaces replaced by "_"; repeats get "#2", "#3" ... in tree order. Ids are recomputed on every call.
@@ -93,7 +93,9 @@ HOW VALUES ARE ENTERED (_set)
         some commands' internal mode out of sync);
       - TBC coordinate boxes (CoordinateEdit) and multi-line command boxes get real keystrokes (WM_CHAR + Enter)
         because a value set in code was shown but not used;
-      - numeric boxes with a Double `Value` get that Value (they ignore typed Text);
+      - numeric boxes with a Double `Value` get that Value (they ignore typed Text), so only numbers are accepted
+        ("1,250.5" counts as one);
+      - multi-line text replaces what the box holds, except in line-by-line command boxes, where it's added;
       - object pickers link an object only for an explicit integer serial or {"serial": n} that exists; strings are
         always typed as text (a point ID is not a serial);
       - multi-select boxes ("Selected: N") take a list of serials; Left/Right boxes get their Side enum set;
@@ -101,9 +103,11 @@ HOW VALUES ARE ENTERED (_set)
         boxes also accept free text.
 
 SAFETY RULES ENFORCED HERE
-    - Buttons, grid clicks, editor-button clicks and window closes are queued with MainForm.BeginInvoke, so they
-      run after this bridge call has returned: a modal popup they open can never block the bridge.
-    - Disabled fields and read-only grid columns are refused; a value that is not a drop-down option is refused.
+    - Buttons, grid clicks, editor-button clicks and popup / window closes (close_dialog, close_forms) are queued
+      with MainForm.BeginInvoke, so they run after this bridge call has returned: a modal popup they open can never
+      block the bridge. Closing a command panel (close) is not queued: it runs inside the call.
+    - Disabled fields and buttons and read-only grid cells are refused; a value that is not a drop-down option is
+      refused.
     - Strings are never treated as object serials, and a serial must exist in the project before it is linked
       (a non-existent serial crashed TBC during Compute on 2026-10-13).
     - Grid rows must match exactly one row; grid_click re-checks the row's values just before clicking.
@@ -117,6 +121,7 @@ SAFETY RULES ENFORCED HERE
 # ---------------------------------------------------------------------------
 # Imports and WPF availability
 # ---------------------------------------------------------------------------
+import re
 import clr
 clr.AddReference("System.Windows.Forms")
 # Action: delegate type for MainForm.BeginInvoke; Decimal: NumericUpDown.Value's type; UInt32: TBC serial numbers.
@@ -178,7 +183,9 @@ def _wpf_windows():
     PresentationSource.CurrentSources (every WPF presentation source of the calling thread, i.e. TBC's UI thread)
     and kept when their RootVisual is a visible Window. Before this existed the dialog tools missed such popups and
     left them open (lesson 14). Returns [Window]; [] without WPF. Read-only.
-    Note: every visible WPF window is returned, modal or not, so _modal_forms treats them all as popups.
+    TBC's data tip (Trimble.Vce.UI.Controls.DataTip, the tip shown while the mouse rests on an object) is a WPF
+    window too, but not a popup: it is left out.
+    Note: every other visible WPF window is returned, modal or not, so _modal_forms treats them all as popups.
     """
     out = []
     if not HAVE_WPF:
@@ -189,7 +196,8 @@ def _wpf_windows():
             # each source is guarded separately: one disposed/odd source must not hide the other windows
             try:
                 w = src.RootVisual
-                if isinstance(w, Window) and w.IsVisible:
+                if (isinstance(w, Window) and w.IsVisible
+                        and not w.GetType().FullName.startswith("Trimble.Vce.UI.Controls.DataTip")):
                     out.append(w)
             except Exception:
                 pass
@@ -381,6 +389,8 @@ def _u_set(g, r, col, v):
     g: the UltraGrid; r: the row (from _u_match); col: column key; v: new value (bool or truthy string for Boolean
     columns: '1', 'true', 'yes', 'on'; anything else is assigned to cell.Value as is).
     Returns the cell's value afterwards (via _cell_text).
+    Raises when the cell can't be edited on screen (read-only column, row or grid): writing cell.Value would still
+    change it.
     Side effects: expands the row's parent rows, gives the grid keyboard focus, makes the row/cell active (the
     selection highlight moves), and commits the change to the grid's data source (UpdateData).
     Verified for Merge Points' 'Included' column (lesson 49).
@@ -388,11 +398,15 @@ def _u_set(g, r, col, v):
     from System import Enum
     # UltraGridAction is Infragistics' enum of grid commands (EnterEditMode, ToggleCheckbox, ...). It is fetched by
     # name from the assembly that defines the grid's BASE class, so this module needs no clr.AddReference to
-    # Infragistics. That base class is UltraGrid itself when g is a subclass (e.g. DisposingUltraGrid). For a plain,
-    # non-subclassed UltraGrid the base class would be a different Infragistics type; whether its assembly also
-    # holds UltraGridAction is not verified (if not, GetType returns None and Enum.Parse fails).
+    # Infragistics. That base class is UltraGrid itself when g is a subclass (e.g. DisposingUltraGrid) and
+    # UltraGridBase for a plain UltraGrid; both are in the assembly that holds UltraGridAction.
     UGA = g.GetType().BaseType.Assembly.GetType("Infragistics.Win.UltraWinGrid.UltraGridAction")
     act = lambda name: g.PerformAction(Enum.Parse(UGA, name))
+    cell = r.Cells[col]
+    # what the user may do with the cell, from its own, its row's, column's, band's and grid's settings:
+    # AllowEdit, ActivateOnly, NoEdit or Disabled
+    if str(cell.ActivationResolved) != "AllowEdit":
+        raise Exception("Cell '%s' is read-only in this row" % col)
     try:
         # expand every ancestor row so a child-band row can be activated
         p = r.ParentRow
@@ -401,7 +415,6 @@ def _u_set(g, r, col, v):
             p = p.ParentRow
     except Exception:
         pass
-    cell = r.Cells[col]
     g.Focus()
     g.ActiveRow = r
     g.ActiveCell = cell
@@ -566,7 +579,7 @@ def grid_set(args):
     ACTION grid_set. ARGS: scope, grid, row ({column: value} matching exactly one row, or an index), column (name
     or header), value.
     UltraGrid: delegated to _u_set; returns {"row": the row as a dict, "column", "now"}.
-    DataGridView: refuses read-only columns; a drop-down cell must be given one of its items (exact text,
+    Read-only cells are refused in both. DataGridView: a drop-down cell must be given one of its items (exact text,
     case-insensitive) or the edit is cancelled and an error lists the options; a text cell gets the text typed into
     its editing control; a bool cell gets cell.Value. Returns {"row": index, "column": name, "now": value after}.
     Side effects: moves the grid's current cell (selection) to the edited cell and commits the edit.
@@ -584,6 +597,8 @@ def grid_set(args):
     if c.ReadOnly:
         raise Exception("Column '%s' is read-only" % c.Name)
     cell = r.Cells[c.Index]
+    if cell.ReadOnly:  # the row or this one cell, in a column that can be edited
+        raise Exception("Cell '%s' is read-only in this row" % c.Name)
     v = args["value"]
     if isinstance(cell.Value, bool) and not isinstance(v, bool):
         # bool cell given text: accept the usual truthy words, everything else means False
@@ -846,11 +861,17 @@ def _root(scope):
 # Discovery finds the inner editor (the "target", which holds the value), climbs to the composite (the "wrapper",
 # which has the Name, Enabled/Visible state, status message and picker methods) and finds its caption label.
 # ---------------------------------------------------------------------------
+def _is_label(c):
+    """True for a caption / static text control: a WinForms Label or an Infragistics UltraLabel (not a Label
+    subclass, so compared by name)."""
+    return isinstance(c, Label) or c.GetType().Name == "UltraLabel"
+
+
 def _has_labels(c):
     """True when container c directly holds at least one Label: then c is a layout container (it carries the
     captions of several fields), not part of one composite field, and _wrapper stops climbing below it."""
     for k in c.Controls:
-        if isinstance(k, Label):
+        if _is_label(k):
             return True
     return False
 
@@ -912,7 +933,7 @@ def _label_in(p, wb):
     best, bd = None, 1e9   # best label to the left and its score
     above, ad = None, 1e9  # best label above and its score
     for k in p.Controls:
-        if not isinstance(k, Label) or not k.Visible or not (k.Text or "").strip() or (k.Text or "").strip() == "?":
+        if not _is_label(k) or not k.Visible or not (k.Text or "").strip() or (k.Text or "").strip() == "?":
             continue
         kb = k.Bounds
         dy = abs((kb.Top + kb.Height / 2.0) - wc)
@@ -969,7 +990,7 @@ def _collect(root, include_hidden=False):
     Returns:
       fields  [Field] in tree order, each with a unique id (see the end of this function)
       buttons [button controls] (WinForms ButtonBase / Infragistics UltraButton, WPF ButtonBase)
-      texts   [Label / TextBlock controls] with static text, for state's "texts" (WinForms: at most 150)
+      texts   [Label / UltraLabel / TextBlock controls] with static text, for state's "texts" (WinForms: at most 150)
     Read-only: nothing is focused, clicked or changed.
     The checks below run in a fixed order and the first that matches claims the control (and usually its whole
     subtree), so the order matters: e.g. CheckBox and RadioButton derive from ButtonBase and must be tested
@@ -1025,15 +1046,16 @@ def _collect(root, include_hidden=False):
             return
         # Infragistics editors (UltraTextEditor, UltraComboEditor, UltraCheckEditor ...): handled as kind 'ultra';
         # _value/_set tell them apart by their members (Items, Checked)
-        if tn.startswith("Ultra") and ("Editor" in tn or tn == "UltraCheckEditor"):
-            add("ultra", c, c)
+        if tn.startswith("Ultra") and "Editor" in tn:
+            # a check editor's own text is its label, as for a CheckBox
+            add("ultra", c, c, (_clean(c.Text) or _label_for(c)) if tn == "UltraCheckEditor" else None)
             return
         if isinstance(c, ButtonBase) or tn in ("UltraButton", "UltraDropDownButton"):
             # keep buttons that have a caption, or whose Name ends in 'button'; buttons with neither are not listed
             if (c.Text or "").strip() or (c.Name and c.Name.lower().endswith("button")):
                 buttons.append(c)  # icon-only buttons (e.g. Adjust Traverse's addButton) are pressed by id
             return
-        if isinstance(c, Label):
+        if _is_label(c):
             # static text (messages, captions, results); '?' placeholders are skipped as in _label_in
             t = (c.Text or "").strip()
             if t and t != "?" and len(texts) < 150:
@@ -1082,22 +1104,40 @@ def _name_of(c):
 # WPF field discovery (macro panels, WPF popups, WPF parts of TBC panels)
 # WPF has no geometry-based labels here: the caption of a box is the text seen just before it in the logical tree.
 # ---------------------------------------------------------------------------
+def _access_text(t):
+    """A WPF caption as shown on screen: without the '_' that marks the access key ('_Cancel' shows as 'Cancel').
+
+    Only the first single '_' is a marker; a doubled '__' is shown as one '_'. None stays None.
+    """
+    i = 0
+    while t:
+        i = t.find("_", i)
+        if i < 0 or i + 1 == len(t):
+            break
+        if t[i + 1] != "_":
+            t = t[:i] + t[i + 1:]
+            break
+        i += 2
+    return t.replace("__", "_") if t else t
+
+
 def _wpf_text(content, depth=0):
     """Text of a WPF Content value (string, TextBlock, AccessText, or a container holding one).
 
     Used for button captions, check box / radio captions and WPF Label contents. A ContentControl or Panel is
     searched (first child with text wins) at most 4 levels deep. Returns cleaned text or None. Read-only.
-    Note: AccessText marks its access key with '_' (not '&'), and _clean does not strip '_'.
+    Strings and AccessText mark their access key with '_' (not '&'); it is removed (_access_text). A TextBlock shows
+    its text as it is.
     """
     if content is None or depth > 4:
         return None
     if isinstance(content, str):
-        return _clean(content)
+        return _clean(_access_text(content))
     try:
         if isinstance(content, WC.TextBlock):
             return _clean(content.Text)
         if isinstance(content, WC.AccessText):
-            return _clean(content.Text)
+            return _clean(_access_text(content.Text))
         if isinstance(content, WC.ContentControl):
             return _wpf_text(content.Content, depth + 1)
         if isinstance(content, WC.Panel):
@@ -1170,7 +1210,8 @@ def _item_text(t, x):
 
     t: the list control (ComboBox / ListBox / CheckedListBox, or a WPF ComboBox which has no GetItemText);
     x: one item. Order: GetItemText (a result starting with '<' is not accepted; the code does not record why),
-    then the first non-callable DisplayText / DisplayName / Name / Caption attribute, then str(x). Lesson 80.
+    then a WPF item container's Content (a ComboBoxItem written in XAML), then the first non-empty, non-callable
+    DisplayText / DisplayName / Name / Caption attribute, then str(x). Lesson 80.
     """
     try:
         if hasattr(t, "GetItemText"):
@@ -1179,11 +1220,16 @@ def _item_text(t, x):
                 return s
     except Exception:
         pass
+    if HAVE_WPF and isinstance(x, WC.ContentControl):
+        # a string is shown as it is: '_' marks no access key inside a list item
+        s = x.Content if isinstance(x.Content, str) else _wpf_text(x.Content)
+        if s:
+            return s
     # fallback: common caption properties of item objects (callable = a method, not a property value)
     for attr in ("DisplayText", "DisplayName", "Name", "Caption"):
         try:
             v = getattr(x, attr, None)
-            if v is not None and not callable(v):
+            if v is not None and not callable(v) and str(v):
                 return str(v)
         except Exception:
             pass
@@ -1211,8 +1257,8 @@ def _value(f):
     """Current value of a field as TBC shows it (JSON-friendly). Read-only.
 
     bool / radio -> True/False; number -> float; entity (object picker) -> {"serial": n, "text": shown text}, or ''
-    when nothing is linked (SerialNumber 0); list -> [ticked item texts] for a checkbox list, else [selected items
-    as str()]; Infragistics check editor -> bool; WPF combo box -> str(SelectedItem) or its Text; everything else ->
+    when nothing is linked (SerialNumber 0); list -> [ticked item texts] for a checkbox list, else [selected item
+    texts]; Infragistics check editor -> bool; WPF combo box -> the selected item's text or its Text; everything else ->
     the target's Text ('' for None). Never raises: an unreadable control gives the string '<unreadable: ...>', so
     one odd control cannot break a whole state / fill reply.
     """
@@ -1235,7 +1281,7 @@ def _value(f):
         if f.kind == "ultra" and hasattr(t, "Checked") and not hasattr(t, "Items"):
             return bool(t.Checked)
         if f.kind == "choice" and f.tech == "wpf":
-            return str(t.SelectedItem) if t.SelectedItem is not None else (t.Text or "")
+            return _item_text(t, t.SelectedItem) if t.SelectedItem is not None else (t.Text or "")
         return str(t.Text) if t.Text is not None else ""
     except Exception as ex:
         return "<unreadable: %s>" % ex
@@ -1312,13 +1358,17 @@ def _btn_desc(b):
     server's dialogs_snapshot lists popup buttons by text, else id.
     """
     d = {"id": _name_of(b) or _btn_text(b), "text": _btn_text(b)}
-    try:
-        en = b.IsEnabled if HAVE_WPF and isinstance(b, DependencyObject) else b.Enabled
-        if not en:
-            d["enabled"] = False
-    except Exception:
-        pass
+    if not _btn_enabled(b):
+        d["enabled"] = False
     return d
+
+
+def _btn_enabled(b):
+    """Whether a WinForms / WPF button can be pressed now; True if unreadable. A press on a disabled one does nothing."""
+    try:
+        return bool(b.IsEnabled if HAVE_WPF and isinstance(b, DependencyObject) else b.Enabled)
+    except Exception:
+        return True
 
 
 def _live(f):
@@ -1424,11 +1474,12 @@ def _set(root, f, v):
 
     root: panel root (for _commit); f: a Field from _collect; v: the caller's value (str, number, bool, list, or a
     dict such as {"serial": n}, {"only": [...]} or {"type": "..."}).
-    Raises: field disabled; radio set to False (WinForms); value not among a drop-down's options; list items
-    missing; serial not in the project.
+    Raises: field disabled; radio set to False; value not among a drop-down's options; list items missing; serial not
+    in the project; not a number for a numeric box; an object or list for a box that only takes text.
     The branches run top to bottom and the first that applies returns. Summary:
       bool / radio      truthy words '1', 'true', 'yes', 'on', 'checked'. WPF: IsChecked. WinForms radio:
-                        PerformClick. WinForms check box: a real mouse click on the glyph, if the state differs.
+                        PerformClick. WinForms check box: a real mouse click on the glyph, if the state differs
+                        (its default action when the click didn't reach it).
       number            NumericUpDown.Value, then tab out.
       entity            int or {"serial": n}: link that object (SetEntity); anything else is typed as text below.
       numeric text box  a writable Double `Value` property: set it, then tab out (typed Text is ignored there).
@@ -1436,9 +1487,10 @@ def _set(root, f, v):
       checkbox list     tick the named items; {"only": [...]} also unticks all others.
       choice / list     select the option whose text equals v (else the only option containing v), tab out.
                         Editable WinForms combo boxes accept other text; drop-down lists raise.
-      text              {"type": s}: keystrokes appended (no Enter, no tab-out); multi-line str: keystrokes;
+      text              {"type": s}: keystrokes appended (no Enter, no tab-out);
                         WPF picker + int/{"serial"}: SetEntity; MemberSelection + list of serials: SetSelection;
-                        LeftRightEdit: Side enum; CoordinateEdit: keystrokes + Enter; WPF "value" ending in a
+                        LeftRightEdit: Side enum; CoordinateEdit: keystrokes + Enter; multi-line str: keystrokes that
+                        replace the text (added at the end in a line command box); WPF "value" ending in a
                         newline: Text + one Enter; otherwise focus, set Text, tab out.
     Side effects: focus changes, clicks, keystrokes and whatever TBC does in response (previews, recompute of the
     panel, auto-advance). `prj` (the open project) comes from the bridge's namespace.
@@ -1469,11 +1521,18 @@ def _set(root, f, v):
             # synchronous in-process click 8 px from the left, vertically centred
             _mouse_click(t, 8, t.Height // 2)  # the check box glyph sits at the left edge
             if bool(t.Checked) != b:
-                t.Checked = b  # fallback when the click did not toggle it
+                # a check box ignores a click at a point where another window covers it (e.g. the AI client over TBC):
+                # its default action raises the same Click
+                try:
+                    t.AccessibilityObject.DoDefaultAction()
+                except Exception:
+                    pass
+            if bool(t.Checked) != b:
+                t.Checked = b  # fallback when neither toggled it
         return
     # --- NumericUpDown: its Value is a .NET Decimal ---
     if f.kind == "number":
-        t.Value = Decimal(float(v))
+        t.Value = Decimal(_number(f, v))
         _commit(root, f)
         return
     # --- object pickers: link by serial only for real numbers (see _resolve_serial), else fall through to typing ---
@@ -1486,12 +1545,9 @@ def _set(root, f, v):
         # (SetEntity(serial, project) is the picker's own "link this object" method; `prj` is the open project)
     # --- TBC numeric boxes: typed Text is ignored, the Double Value must be set (see _is_numeric_edit) ---
     if f.kind == "text" and _is_numeric_edit(t):
-        try:
-            t.Value = float(v)
-            _commit(root, f)
-            return
-        except (TypeError, ValueError):
-            pass  # float() could not parse v (or v is a dict/None): fall through and type it as text
+        t.Value = _number(f, v)  # raises for anything else: typed text would show but the old Value would stay
+        _commit(root, f)
+        return
     # --- Infragistics editors without a list ---
     if f.kind == "ultra" and hasattr(t, "Checked") and not hasattr(t, "Items"):  # UltraCheckEditor
         b = v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on", "checked")
@@ -1503,7 +1559,7 @@ def _set(root, f, v):
             t.Focus()
         except Exception:
             pass
-        t.Text = "" if v is None else str(v)
+        t.Text = _plain_text(f, v)
         _commit(root, f)
         return
     # --- checkbox lists (CheckedListBox or anything with SetItemChecked) ---
@@ -1553,7 +1609,7 @@ def _set(root, f, v):
         # a user typing into it; a DropDownList (and every other list) only accepts its options
         if f.kind == "choice" and f.tech == "winforms" and str(t.DropDownStyle) != "DropDownList":
             t.Focus()
-            t.Text = str(v)
+            t.Text = _plain_text(f, v)
             _commit(root, f)
             return
         raise Exception("'%s' is not an option for '%s'. Options: %s" % (v, f.id, texts[:MAX_OPTIONS]))
@@ -1561,9 +1617,6 @@ def _set(root, f, v):
     # The special cases are tried first; the plain "focus, set Text, tab out" path is at the very end.
     if f.tech == "winforms" and isinstance(v, dict) and "type" in v and isinstance(t, TextBoxBase):
         _type_keys(t, str(v["type"]))  # {"type": "..."}: keystrokes appended at the end, no Enter, no tab-out
-        return
-    if f.tech == "winforms" and isinstance(v, str) and "\n" in v and isinstance(t, TextBoxBase):
-        _type_keys(t, v)  # multi-line command text: type it line by line like the user
         return
     # WPF: an int (bool excluded, since bool is an int subclass) or {"serial": n} given to a box inside a WPF
     # SelectEntity picker (lesson 62); WPF boxes are found as kind 'text', so the entity branch above did not apply
@@ -1607,8 +1660,16 @@ def _set(root, f, v):
         if tb is not None:
             tb.Focus()
             tb.SelectAll()
-            _type_keys(tb, str(v).replace("\n", "") + "\n")
+            _type_keys(tb, _plain_text(f, v).replace("\n", "") + "\n")
             return
+    if f.tech == "winforms" and isinstance(v, str) and "\n" in v and isinstance(t, TextBoxBase):
+        # multi-line text: typed line by line like the user. It replaces the old text (Edit Text), as a single line
+        # does; Create COGO's 'Line commands' box takes one command per Enter, so there it's added at the end
+        if not (f.label or "").lower().startswith("line commands"):
+            t.Focus()
+            t.SelectAll()
+        _type_keys(t, v)
+        return
     if f.tech == "wpf" and isinstance(v, str) and v.endswith("\n"):
         # "value\n": type it and press Enter without leaving the box (Quick Line / Outline add one vertex per Enter)
         # (lesson 60: don't use this where Enter means OK; Capture Outline treats Enter as finish, lesson 53)
@@ -1617,12 +1678,36 @@ def _set(root, f, v):
         _wpf_enter(t)
         return
     # default: the user's way of entering a value - click into the box, type, Tab out
+    s = _plain_text(f, v)
     try:
         t.Focus()  # WinForms and WPF: enter the box like the user before typing
     except Exception:
         pass
-    t.Text = "" if v is None else str(v)
+    t.Text = s
     _commit(root, f)
+
+
+def _number(f, v):
+    """v as a float for a numeric box: a number, or text holding one ("12.5", "1,250.5" with thousands separators).
+    Raises for anything else (also empty text, True/False and NaN/infinity). f is only used in the message."""
+    s = str(v).strip()
+    if re.match(r"[+-]?\d{1,3}(,\d{3})+(\.\d*)?$", s):
+        s = s.replace(",", "")
+    try:
+        n = float(s)
+        if n - n == 0:  # not for NaN and infinity
+            return n
+    except ValueError:
+        pass
+    raise Exception("'%s' is not a number; field '%s' only takes a number" % (v, f.id))
+
+
+def _plain_text(f, v):
+    """v as the text to type into a box ('' for None). Raises for a dict or list: only pickers, multi-select boxes and
+    lists take those, and typing them would put Python text such as "{'serial': 5}" into the field."""
+    if isinstance(v, (dict, list, tuple)):
+        raise Exception("Field '%s' only takes text, not %s" % (f.id, v))
+    return "" if v is None else str(v)
 
 
 def _wpf_enter(t):
@@ -1729,7 +1814,7 @@ def _is_numeric_edit(t):
 
 def _resolve_serial(v):
     """Serial number for a picker field, ONLY when the caller passed a real number ({"serial": n} or an int).
-    Strings are never treated as serials: '4700486' is a point ID typed by the user, not object #4700486.
+    Strings are never treated as serials: '10500' is a point ID typed by the user, not object #10500.
     (Treating it as a serial linked TBC to a non-existent object and crashed it during Compute, 2026-10-13.)
     The serial must exist, otherwise refuse.
 
@@ -1770,6 +1855,12 @@ def _find_button(buttons, key):
     raise Exception("No button '%s'. Buttons: %s" % (key, [_btn_desc(b) for b in buttons]))
 
 
+def _off_text(b):
+    """The message for a button that can't be pressed because it is disabled."""
+    return ("Button '%s' is disabled, so nothing was pressed. TBC may enable it a moment after the last entry (try "
+            "command_ui_click), or the panel still needs something." % (_btn_text(b) or _name_of(b)))
+
+
 def _press(b):
     """Press asynchronously so a modal popup can't block the bridge.
 
@@ -1800,8 +1891,10 @@ def state(args):
 
     ARGS: scope ('command' default, 'dialog[:i]', 'pane:<title>'), include_hidden (also report fields in hidden or
     collapsed parts), include_text (default True: static texts such as messages).
-    Always returns modal_dialogs (index, title, .NET type of every popup), open_command (key or None) and panes
-    (title, open). With scope 'command' and no open command it stops there. Otherwise it adds:
+    Always returns modal_dialogs (index, title, full .NET type name and wpf of every popup; a WPF window may be an
+    ordinary tool window, the others are modal), open_command (key or None), calculating (the project's
+    InCalculateLoop; False without a project) and panes (title, open). With scope 'command' and no open command it
+    stops there. Otherwise it adds:
       command {key, caption} (command scope) | pane {title, control} + grids (pane scope) | dialog {title},
       fields (see _describe), buttons (see _btn_desc), tabs (if the root has tab controls), texts (max 80, without
       texts that are also a field's label).
@@ -1809,9 +1902,15 @@ def state(args):
     tbc_busy). A popup's message is read from its texts / text fields by the server.
     """
     scope = args.get("scope") or "command"
-    out = {"modal_dialogs": [{"index": i, "title": _title(f), "type": f.GetType().FullName} for i, f in enumerate(_modal_forms())]}
+    out = {"modal_dialogs": [{"index": i, "title": _title(f), "type": f.GetType().FullName,
+                              "wpf": bool(HAVE_WPF and isinstance(f, DependencyObject))}
+                             for i, f in enumerate(_modal_forms())]}
     ch, cmd = _cmd()
     out["open_command"] = str(cmd.Key) if cmd is not None else None
+    try:
+        out["calculating"] = bool(prj.InCalculateLoop) if prj is not None else False
+    except Exception:
+        out["calculating"] = False
     out["panes"] = [{"title": t, "open": not p.Closed} for t, p in _dock_panes()]
     if scope == "command" and cmd is None:
         return out
@@ -1851,14 +1950,16 @@ def fill(args):
     tbc_dialogs action=fill.
 
     ARGS: scope, values ([[label_or_id, value], ...] in the order a user would fill them, or a dict), press (button
-    text or id, pressed only when every value went in), stop_on_error (default True: stop at the first failure).
+    text or id of a visible button, pressed only when every value went in and it is enabled), stop_on_error (default
+    True: stop at the first failure).
     Flow per value: match the field (_match, over ALL fields including hidden ones, preferring visible), enter the
     value (_set), record what TBC now shows. After a radio / check box / drop-down / Infragistics editor / picker
     change the panel is re-read, because such options can rebuild parts of the panel (lesson 29).
     After all values: every field that was set is re-read once more (a later entry can make TBC reset an earlier
     one) and a "warning" is added when a requested non-empty value left the field empty.
     Returns {"set": [{field (id), label, requested, now, status}], "errors": [{field (as given), error}],
-    "pressed": button text (if pressed)}.
+    "pressed": button text (if pressed)}. A disabled button is reported in "errors" (field = press), so "set" still
+    says what was filled.
     The press is asynchronous (_press): its effects (popups, recompute) are inspected by the server afterwards
     (ui_after), together with a short settle time and the wait for Compute Project. The server also applies its
     field-order guards (guard_fill) before calling this.
@@ -1885,8 +1986,9 @@ def fill(args):
     fields, buttons, _ = _collect(root, True)
     for d in done:
         try:
-            # matched again by id: if the panel rebuilt itself the id may now point at the new control
-            f = _match(fields, d["field"])
+            # looked up again by its exact id (_match would prefer the visible one of several same-named boxes): if the
+            # panel rebuilt itself the id may now point at the new control
+            f = [x for x in fields if x.id == d["field"]][0]
             d["now"] = _value(f)
             d["status"] = _status(f)
             if str(d["now"]).strip() == "" and str(d["requested"]).strip() != "":
@@ -1896,9 +1998,13 @@ def fill(args):
     out = {"set": done, "errors": errors}
     # never press after a failed entry: the panel would act on a half-filled form
     if args.get("press") and not errors:
+        _, buttons, _ = _collect(root, False)  # only buttons the user can see, as in click
         b = _find_button(buttons, args["press"])
-        _press(b)
-        out["pressed"] = _btn_text(b)
+        if _btn_enabled(b):
+            _press(b)
+            out["pressed"] = _btn_text(b)
+        else:
+            errors.append({"field": args["press"], "error": _off_text(b)})
     return out
 
 
@@ -1945,9 +2051,11 @@ def _select_tab(root, name):
     """Select the first tab (in any tab control under root) whose caption equals name, case-insensitively.
 
     Sets SelectedTab directly (no mouse click), synchronously; the panel then shows that tab's page.
-    Returns the tab's caption, or None when no tab has that name.
+    Returns the tab's caption, or None when no tab has that name (or name is empty).
     """
-    k = _clean(name).lower()
+    k = (_clean(name) or "").lower()
+    if not k:
+        return None
     for tc in _tab_controls(root):
         tabs = list(tc.Tabs) if tc.GetType().Name == "UltraTabControl" else list(tc.TabPages)
         for t in tabs:
@@ -1965,7 +2073,8 @@ def click(args):
     server's safe_dismiss for Cancel/Close/No).
 
     ARGS: scope, button (Name or caption). Only VISIBLE buttons are considered (_collect with include_hidden False).
-    If no button matches, a tab with that caption is selected instead ("clicking a tab header").
+    If no button matches, a tab with that caption is selected instead ("clicking a tab header"). Raises when the button
+    is disabled.
     Returns {"pressed": caption} (the press itself is queued, see _press) or {"selected_tab": caption}.
     Which buttons may be pressed on a popup (license popups, safe buttons) is decided by the server, not here.
     """
@@ -1978,6 +2087,8 @@ def click(args):
         if t:
             return {"selected_tab": t}
         raise
+    if not _btn_enabled(b):
+        raise Exception(_off_text(b))
     _press(b)
     return {"pressed": _btn_text(b)}
 

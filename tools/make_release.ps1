@@ -6,7 +6,8 @@
 # Maintainer tool (not shipped). Mirrors .github\workflows\release.yml so the package can be checked before a
 # tag is pushed: stage the paths listed in release_files.txt into dist\tbc-mcp-v<version>\, strip per-machine
 # and generated files, zip the staging folder (the zip holds one top-level folder tbc-mcp-v<version>), then
-# delete the staging folder. Needs no TBC. dist\ is in .gitignore. Pass -Version without the leading "v".
+# delete the staging folder. Stops, as the workflow does, when the macro isn't the one the server expects; the offline
+# tests are not run here. Needs no TBC. dist\ is in .gitignore. Pass -Version without the leading "v".
 # Any error stops the script ($ErrorActionPreference = 'Stop').
 param([string]$Version)
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,10 @@ if (-not $Version) {
     $m = Select-String -Path (Join-Path $root 'mcp_server\tbc_mcp_server.py') -Pattern 'SERVER_VERSION = "([^"]+)"'
     $Version = $m.Matches[0].Groups[1].Value
 }
+# the macro and the server are released together
+$bridge = (Select-String -Path (Join-Path $root 'tbc_macro\TbcMcpBridge.py') -Pattern '^BRIDGE_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+$expected = (Select-String -Path (Join-Path $root 'mcp_server\tbc_mcp_server.py') -Pattern '^BRIDGE_EXPECTED = "([^"]+)"').Matches[0].Groups[1].Value
+if ($bridge -ne $expected) { throw "BRIDGE_VERSION $bridge (tbc_macro) isn't BRIDGE_EXPECTED $expected (mcp_server)." }
 $name = "tbc-mcp-v$Version"
 $dist = Join-Path $root 'dist'
 $stage = Join-Path $dist $name

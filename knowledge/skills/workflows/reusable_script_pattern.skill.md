@@ -13,6 +13,7 @@ parameters: []
 
 Save once a snippet has worked on a real project and the task is likely to recur (renaming, relayering, reports,
 QC checks, exports). Search first: `tbc_skills action=search query=...` (also finds scripts).
+With `TBC_MCP_ALLOW_PYTHON=0` on this computer saving is refused; scripts already saved still run.
 
 ## Template
 
@@ -37,7 +38,8 @@ result = {"count": len(changed), "sample": changed[:20], "dry_run": dry}
 ## Checklist
 
 - Declare every input in `parameters` with a type and default; keep names snake_case.
-- `mode: read` for reports/checks, `write` for anything that changes the project (one undo step, rolls back on error).
+- `mode: read` for reports/checks (runs as a query: whatever it changes is rolled back), `write` for anything that changes the project (one undo step, rolls back on error).
 - Destructive scripts take `dry_run` (boolean, default true); run dry first and show the user the result.
+- Everything in a script is in meters: multiply by `f` for display units, divide going in.
 - Return compact results (counts, samples), not whole objects.
 - Once proven, promote to a skill (`tbc_skills action=save`) with the rules and gotchas you discovered.

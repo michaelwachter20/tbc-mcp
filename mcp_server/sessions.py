@@ -40,15 +40,13 @@ KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 FILE_RE = re.compile(r"^\d+\.json$")
 
 
-def user_dir():
-    """The private per-user folder (TBC_MCP_USER_DIR, else %LOCALAPPDATA%\\TBC-MCP); the same one license profiles use."""
-    return os.environ.get("TBC_MCP_USER_DIR") or os.path.join(
-        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "TBC-MCP")
-
-
 def sessions_dir():
-    """Where the bridge writes its session files (TBC_MCP_SESSIONS_DIR overrides, for tests)."""
-    return os.environ.get("TBC_MCP_SESSIONS_DIR") or os.path.join(user_dir(), "sessions")
+    """Where the bridge writes its session files (TBC_MCP_SESSIONS_DIR overrides, for tests).
+
+    TBC_MCP_USER_DIR (the license profiles' folder) doesn't move it: the bridge inside TBC doesn't know that variable
+    and always writes to %LOCALAPPDATA%\\TBC-MCP\\sessions."""
+    return os.environ.get("TBC_MCP_SESSIONS_DIR") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "TBC-MCP", "sessions")
 
 
 def legacy_info_file():

@@ -64,7 +64,8 @@ py -3.12 tests\test_server_fixes.py
 py -3.12 tests\test_watchdog.py
 ```
 
-`test_knowledge_audit.py` and `test_knowledge_split.py` call `git`, so git must be on PATH. Every other file in
+`test_knowledge_audit.py` and `test_knowledge_split.py` need `git`: the one on PATH, else GitHub Desktop's or Git for
+Windows', which they find themselves. Every other file in
 `tests\` (the `*_tests.py` suites, `tab_survey.py`, `cad_tab_survey.py`, `test_mcp_stdio.py`, `test_v2_e2e.py`,
 `tests\dev\`) drives a live TBC or TBC's IronPython: don't run them in an automated session.
 
@@ -96,7 +97,8 @@ to run it.
    database with a newer `schema_version`; `practices.json`: only `source: "tbc"` entries, re-read before writing,
    keep unknown fields, atomic writes, never rewrite a file that doesn't parse. No tool keeps copies of job files.
 5. **Be gentle with TBC.** Go through the existing safety helpers (`check_license`, `pace_command`, `wait_idle`,
-   `safe_dismiss`, `check_known_danger`) instead of calling the bridge directly for anything that runs a command.
+   `refuse_open_popups`, `guard_press`, `safe_dismiss`, `check_known_danger`) instead of calling
+   the bridge directly for anything that runs a command.
    Never press buttons on license popups, never cancel a progress window, delete through TBC's Delete command.
 6. **Privacy.** License profiles stay in `%LOCALAPPDATA%\TBC-MCP`; screenshots capture TBC only; no tokens,
    license details or user-profile paths in anything shared.

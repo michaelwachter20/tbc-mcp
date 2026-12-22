@@ -15,11 +15,12 @@ before adding; TBC changes only entries whose source is "tbc"; fields TBC doesn'
 right before every write and written atomically (temp file in the same folder, then rename), UTF-8 without BOM, LF,
 2-space indent; a file that doesn't parse is never rewritten. Each change holds practices.json.lock (knowledge.file_lock,
 so two servers never lose each other's change), keeps the last 3 versions in practices.backups\\ (Civil 3D MCP's naming), and retries the
-rename while Windows holds the file. The current practices are shown to the AI at the start of a session, next to the
-user's preferences (practices_text).
+rename while Windows holds the file. The current practices reach the AI with the skill working_safely_in_tbc, next to
+the user's preferences (knowledge.knowledge_briefing); the server instructions only give their number.
 
 Runs in the CPython MCP server only (never inside TBC, never through the bridge). Callers: tbc_mcp_server.py's
-t_practices (tool tbc_practices) and its INSTRUCTIONS (practices_text), and projects.overview (current). Uses
+t_practices (tool tbc_practices), knowledge.py's briefing, counts and search scoring (current), and
+projects.overview (current). Uses
 knowledge.py for the shared folder, locks, backups, atomic replace and the job-data check, and projects.py for the
 one-line clean-up, timestamps and tool names. Civil 3D MCP and Project Analyzer read and write the same file under
 the same rules, each changing only its own entries.
@@ -33,7 +34,7 @@ import knowledge as K
 import projects as P
 
 SOURCE = "tbc"
-MAX_SHOWN = 100  # practices listed in the server instructions
+MAX_SHOWN = 100  # practices listed by practices_text
 
 
 def path():
@@ -90,23 +91,30 @@ def _clean(text):
     text = P.one_line(text)
     if not text:
         raise K.KnowledgeError("text is required: the practice, one line.")
+    _refuse_job_data(text)
+    return text
+
+
+def _refuse_job_data(text):
+    """KnowledgeError when a practice's text or topics hold job data."""
     problems = K.job_data_problems(text)
     if problems:
         raise K.KnowledgeError("Not saved: a practice holds on every job, but this one has %s. Facts about one job go "
                                "in tbc_project_notes action=add (ask the user first)." % "; ".join(problems))
-    return text
 
 
 def _topics(topics):
     """Topics as a clean list of lower-case one-line words (one string is taken as a list of one); None stays None
-    (update: leave the topics as they are). KnowledgeError for anything that isn't strings."""
+    (update: leave the topics as they are). KnowledgeError for anything that isn't strings, or for job data."""
     if topics is None:
         return None
     if isinstance(topics, str):
         topics = [topics]
     if not isinstance(topics, list) or not all(isinstance(t, str) for t in topics):
         raise K.KnowledgeError("topics must be a list of words, e.g. ['storm', 'slope'].")
-    return [P.one_line(t).lower() for t in topics if P.one_line(t)]
+    topics = [P.one_line(t) for t in topics if P.one_line(t)]
+    _refuse_job_data("\n".join(topics))
+    return [t.lower() for t in topics]
 
 
 def list_practices(include_retired=False):
@@ -124,7 +132,7 @@ def search(query, limit=20):
         raise K.KnowledgeError("query is required")
     hits = []
     for e in current():
-        s = K._score(query, e.get("practice"), " ".join(str(t) for t in e.get("topics") or []))
+        s = K._score(query, " ".join([str(e.get("practice"))] + [str(t) for t in e.get("topics") or []]))
         if s:
             hits.append((s, e))
     hits.sort(key=lambda h: -h[0])
@@ -203,7 +211,7 @@ def remove(pid):
 
 
 def practices_text():
-    """The current practices as the block the server appends to its instructions; '' when there are none."""
+    """The current practices as one block of text, at most MAX_SHOWN of them; '' when there are none."""
     items = current()
     if not items:
         return ""

@@ -3,7 +3,8 @@
 Tests TBC MCP's software know-how without TBC (mcp_server/knowledge.py): the built-in layer in the repository's
 knowledge\\ is read only, everything learned goes to TBC_MCP_KNOWLEDGE_DIR (else <shared>\\tbc), and reads merge
 the two with the learned version winning. Also the general-knowledge rules (duplicates, lessons surfacing by
-command, the job-data guard), and that a whole session of writes leaves the repository untouched.
+command, the job-data guard), damaged files (never saved over, never hiding the rest), search ranking, and that a
+whole session of writes leaves the repository untouched.
 
 Needs TBC
     No. A made-up built-in layer and the learned layer live in a temporary folder; the last part runs the real
@@ -51,6 +52,7 @@ os.environ["TBC_MCP_KNOWLEDGE_DIR"] = learned
 sys.path.insert(0, os.path.join(repo, "mcp_server"))
 import knowledge as K  # noqa: E402
 import projects as P  # noqa: E402
+import practices as PR  # noqa: E402
 
 ok = True
 
@@ -69,6 +71,28 @@ def raises(fn, text):
     except K.KnowledgeError as ex:
         return text.lower() in str(ex).lower()
     return False
+
+
+def attempt(fn):
+    """What fn() returns, or the exception it raised as a value, so a read that breaks fails its own check instead of
+    ending the run."""
+    try:
+        return fn()
+    except Exception as ex:
+        return ex
+
+
+def data(path):
+    """A file's bytes."""
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write_bytes(path, raw):
+    """Write a file's bytes as they are (a damaged file, or putting one back)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(raw)
 
 
 def write(path, text):
@@ -207,6 +231,99 @@ finally:
     os.environ["PROJECT_KNOWLEDGE_DIR"] = saved_shared
 check(not os.path.exists(os.path.join(work, "no such folder")), "...and isn't created by the check")
 
+with open(os.path.join(shared, "projects", "generic-names.json"), "w", encoding="utf-8") as f:
+    json.dump({"name": "2026", "notes": [], "folders": [
+        os.path.join(work, "jobs", "Quarry", "2026"), os.path.join(work, "jobs", "77 Birch Road", "Survey Data"),
+        os.path.join(work, "jobs", "77 Birch Road", "field-data"), "D:\\Users\\pat smith\\2026"]}, f)
+P.forget_jobs()
+check([K.job_data_problems(t) for t in ("Verified on TBC 2026.10: open the panel first", "Copy the survey data and field data first",
+                                       "Use pat smith style names")] == [[], [], []],
+      "a year, 'Survey Data' and a profile's name as a job's folder don't block lessons")
+check(refused(lambda: K.add_lesson("On 77 Birch Road the control was offset", "control")),
+      "...and the folder above a generic one names the job")
+allowed = ["print('N:\\t%.3f  E:\\t{0}' % n)", "msg = 'Z:\\n' + str(z)", "root.SelectNodes('//Point/Name')",
+           'root.findall("//CgPoints/CgPoint")', "s = settings.Job\nprint(s)"]
+check([t for t in allowed if K.job_data_problems(t)] == [], "code isn't taken for a path or a file: labels with \\t or \\n, XPath, settings.Job")
+blocked = ["Read N:\\temp\\a.csv", "open(r'Z:\\new job\\a.csv')", "It is on X:\\t-files\\a", "Copy //fileserver/jobs/a.csv",
+           'open("//fileserver/jobs/a.csv")', "See \\\\fileserver\\jobs", "CP.job holds it", "CP.JOB holds it", "Import Elm.Job first"]
+check([t for t in blocked if not K.job_data_problems(t)] == [], "...and paths, shares and job files that look like it are still refused")
+check(raises(lambda: PR.add("Set control before topo", ["control", "Elm Street Drainage"]), "tbc_project_notes")
+      and raises(lambda: PR.add("Set control before topo", "P:\\Jobs\\1234"), "absolute path"), "a practice's topics are checked for job data too")
+own = PR.add("Set control before topo", ["control"])["practice"]["id"]
+check(raises(lambda: PR.update(own, topics=["elm street"]), "tbc_project_notes") and PR.current()[-1]["topics"] == ["control"],
+      "...when they are changed as well")
+os.remove(os.path.join(shared, "projects", "generic-names.json"))
+P.forget_jobs()
+
+# --- damaged files: never saved over, the built-ins still read, and the user is told ------------------------------
+K.add_pref("A second preference, so there is an earlier version")
+good = data(K.PREFS)
+write_bytes(K.PREFS, good.rstrip()[:-1] + b",\n]")  # a stray comma from an edit by hand
+torn = data(K.PREFS)
+for label, change in (("add", lambda: K.add_pref("Third")), ("update", lambda: K.update_pref(p1["id"], "Changed")),
+                      ("remove", lambda: K.remove_pref(p1["id"]))):
+    check(raises(change, K.PREFS) and raises(change, K.backup_dir(K.PREFS)) and data(K.PREFS) == torn,
+          "preferences that can't be read: %s is refused, naming the file and its backups" % label)
+check([p["id"] for p in K.list_prefs()] == [1] and K.PREFS in K.knowledge_briefing(), "...the built-in ones are still read, and the briefing says so")
+write_bytes(K.PREFS, good)
+check(K.add_pref("Third")["id"] and K.PREFS not in K.knowledge_briefing(), "...and once it is put right everything works again")
+
+panel = os.path.join(learned, "commands", "createlinestring.json")
+good = data(panel)
+write_bytes(panel, good[:-20])
+torn = data(panel)
+check((K.get_command("createlinestring") or {}).get("caption") == "Create Linestring", "a damaged command record: the built-in one is used")
+check(K.record_command({"command": {"key": "createlinestring", "caption": "Create Linestring"}}) is None and data(panel) == torn,
+      "...opening the panel doesn't save over it")
+check(raises(lambda: K.add_command_note("createlinestring", "Another note"), panel) and data(panel) == torn, "...a note is refused, naming the file")
+check(any(panel in n for n in K.remembered_for_command("createlinestring")["notes"]), "...and the AI is told when the panel opens")
+write_bytes(panel, good)
+
+ansi = "---\nname: %s\ncategory: survey\n---\n\nStra\u00dfe und H\u00f6he.\n"
+write(os.path.join(builtin, "skills", "survey", "ansi_skill.skill.md"), ansi % "ansi_skill")
+bad_skill = os.path.join(learned, "skills", "survey", "ansi_skill.skill.md")
+write_bytes(bad_skill, (ansi % "ansi_skill").encode("cp1252"))
+bad_script = os.path.join(learned, "scripts", "shipped_script.py")
+write_bytes(bad_script, K.build_script("shipped_script", "x", "read", [], "# Stra\u00dfe").encode("cp1252"))
+listed = attempt(lambda: [(x["layer"], "error" in x) for x in K.list_skills() if x["name"] == "ansi_skill"])
+check(listed == [("built-in", False), ("learned", True)], "a skill file that isn't UTF-8 is listed with its error, next to the built-in one: %r" % (listed,))
+listed = attempt(lambda: sorted((x["layer"], "error" in x) for x in K.list_scripts() if x["name"] == "shipped_script"))
+check(listed == [("built-in", False), ("learned", True)], "...and a script file")
+check("Stra\u00dfe" in str(attempt(lambda: K.read_skill("ansi_skill"))) and "result = 1" in str(attempt(lambda: K.read_script("shipped_script")))
+      and isinstance(attempt(lambda: K.search("shipped")), list), "...reading and searching still work, with the built-in versions")
+check("already exists" in str(attempt(lambda: K.save_skill("ansi_skill", "survey", "d", "New"))), "...and a new skill doesn't replace the file silently")
+os.remove(bad_skill)
+os.remove(bad_script)
+
+# --- add, never delete: archives and releases ---------------------------------------------------------------------
+made = []
+for text in ("first = 1", "second = 2"):
+    K.save_script("cycle", K.build_script("cycle", "", "read", [], text))
+    K.save_script("cycle", K.build_script("cycle", "", "read", [], text + "0"), overwrite=True)
+    made.append((K.parse_script(K.read_script("cycle"))[0]["previous_version_archived"], text + "\n"))
+    made.append((K.delete_script("cycle")["archived_as"], text + "0\n"))
+check(len({n for n, _ in made}) == 4 and all(K.parse_script(K._read(os.path.join(learned, "scripts", *n.split("/"))))[1] == code for n, code in made),
+      "a script retired and saved again keeps every earlier version: %s" % [n for n, _ in made])
+check(raises(lambda: K.save_skill("other_skill", "survey", "d", "New steps.", overwrite=True), "append_version_section")
+      and "the button moved" in K.read_skill("other_skill"), "a skill that also holds another release's section can't be overwritten")
+
+# --- a lesson about a command is also a note on its panel: both go -------------------------------------------------
+both = "Pick the layer before the first vertex"
+lid = K.add_lesson(both, "createlinestring")["id"]
+K.add_command_note("createlinestring", both)
+K.delete_lesson(lid)
+notes = K.remembered_for_command("createlinestring")["notes"]
+check(both not in notes and "Press Enter after the last vertex" in notes, "deleting a lesson removes its note from the command's panel, not the others")
+
+# --- search ranking -----------------------------------------------------------------------------------------------
+for n in range(6):
+    K.save_skill("long_text_%d" % n, "general", "A long text", "How to use the grid of the report, and to print the report. " * 40)
+K.save_skill("grid_volume", "general", "Report the volume between two surfaces", "Steps.")
+K.save_script("volume_of_grid", K.build_script("volume_of_grid", "Report the volume of a grid", "read", [], "result = 0"))
+found = [h["name"] for h in K.search("how to report the volume of a grid", ["skill", "script"], limit=3)]
+check({"grid_volume", "volume_of_grid"} <= set(found), "search: a name and description about it come before long texts full of common words: %s" % found)
+check([h["name"] for h in K.search("steps to the", ["skill"])] and K.search("how to", ["skill"]), "...and common words alone still find something")
+
 # --- the real built-ins load ------------------------------------------------------------------------------------
 K.BUILTIN_ROOT = os.path.join(repo, "knowledge")
 real = {s["name"]: s for s in K.list_skills()}
@@ -225,7 +342,7 @@ K.add_lesson("A general lesson from the session", "createlinestring")
 K.delete_lesson([l for l in K.list_lessons() if l["id"] < K.USER_ID_BASE][0]["id"])
 K.add_pref("A general preference from the session")
 K.update_pref(K.list_prefs()[0]["id"], "A changed built-in preference")
-K.save_skill("working_safely_in_tbc", "basics", "Changed", "Changed steps.", overwrite=True)
+K.save_skill("tbc_api_basics", "basics", "Changed", "Changed steps.", overwrite=True)
 K.append_version_section("working_safely_in_tbc", "Release notes for a later TBC.", release="2099.10")
 name = K.list_scripts()[0]["name"]
 K.save_script(name, K.build_script(name, "Changed", "read", [], "result = 3"), overwrite=True)

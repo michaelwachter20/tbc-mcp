@@ -17,7 +17,7 @@ verified: "2026-10-13 on TBC 2026.10, throwaway objects on layer MCP_LWTEST, eac
 
 | Box | What to pass | How the tool enters it |
 |---|---|---|
-| Coordinate box, WinForms (Three-Point Circle/Rectangle, Boundary, Polyline) | point ID string, e.g. `"4700486"` | real keystrokes + Enter (setting it in code shows the value but TBC says "Pick a point in a Plan View") |
+| Coordinate box, WinForms (Three-Point Circle/Rectangle, Boundary, Polyline) | point ID string, e.g. `"10500"` | real keystrokes + Enter (setting it in code shows the value but TBC says "Pick a point in a Plan View") |
 | Coordinate box, WPF (Create Circle, Arc, Rectangle, Quick Line, Divide Area) | point ID string | typed, committed by tabbing out; a value ending in `\n` presses Enter once instead |
 | Object picker, WinForms (`Line`, `Line to offset`, `Base line` ...) | integer serial | `SetEntity` |
 | Object picker, WPF (Divide Area `Area to Divide`, Insert Segment `Line`) | integer serial | `SetEntity` on the WPF SelectEntity |

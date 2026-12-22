@@ -48,8 +48,8 @@ their panels the way you would, and keeps getting smarter with every session.
   other way round. TBC MCP doesn't need either of them: on its own it keeps the job's notes in the same database.
 - **Your own documents for each job.** Put proposal guidelines, requirements for the building type, standards or
   code books in the job's **User Knowledge** folder; the AI follows them when they apply and says which one.
-- **Knows your license.** Every user's subscription is different. The server builds a license profile each time it
-  starts and quietly skips commands you aren't licensed for, without a single license popup.
+- **Knows your license.** Every user's subscription is different. The server builds a fresh license profile the first
+  time it needs one after it starts, and quietly skips commands you aren't licensed for, without a single license popup.
 - **Polite by design.** Paced command launches, waits for Compute Project, never cancels a progress bar, and backs out
   of popups instead of guessing.
 - **Little install fuss.** Python's standard library plus one small package (`zstandard`) on the outside, one macro
@@ -80,10 +80,12 @@ flowchart LR
 ```
 
 - Work runs on TBC's own UI thread at background priority, so the bridge stays out of TBC's way.
-- API edits are single undo steps, so **Ctrl+Z in TBC** reverses them.
+- **Ctrl+Z in TBC** reverses what the AI did: a change through a dedicated tool is one undo step, and each press of a
+  button in a command panel is its own (points with feature codes: one per point).
 - The panel engine (`mcp_server\ipy\*.py`) is sent to TBC with each call, so improvements apply instantly without
   reinstalling the macro.
-- When TBC closes or crashes, the server notices and shuts itself down. No orphaned processes.
+- When TBC closes or crashes, the server notices and shuts itself down. No orphaned processes; your AI app has to
+  start it again for the next TBC ([how](#after-tbc-closed-or-crashed)).
 
 ---
 
@@ -104,10 +106,15 @@ About 10 minutes, once per computer.
 ### Step 1 - Download
 
 Go to this repository's **Releases** page (right-hand side on GitHub) and download the latest
-`tbc-mcp-vX.Y.Z.zip`. Unzip it somewhere permanent, for example `C:\Tools\tbc-mcp`. (Avoid the Downloads folder:
-the AI client will run the server from wherever you put it.)
+`tbc-mcp-vX.Y.Z.zip`. The zip holds one folder, `tbc-mcp-vX.Y.Z`:
 
-Prefer git? `git clone` the repository instead; everything below is the same.
+1. Unzip it somewhere permanent, for example into `C:\Tools`. (With Windows' **Extract All**, change the suggested
+   folder to `C:\Tools`. Avoid the Downloads folder: the AI client will run the server from wherever you put it.)
+2. Rename the folder `C:\Tools\tbc-mcp-vX.Y.Z` to `C:\Tools\tbc-mcp`, so its path can stay the same when you update.
+   `install_macro.ps1` and `mcp_server` must be right inside it.
+
+The steps below use `C:\Tools\tbc-mcp`. Prefer git? `git clone` the repository instead and use that folder; it also has
+the docs, tests and tools, which the zip leaves out.
 
 ### Step 2 - Check Python
 
@@ -128,14 +135,14 @@ Without it everything works except showing the text of a job's documents from th
 
 ### Step 3 - Install the bridge macro into TBC
 
-In the unzipped folder, right-click empty space > **Open in Terminal** (or open PowerShell there) and run:
+In that folder (`C:\Tools\tbc-mcp`), right-click empty space > **Open in Terminal** (or open PowerShell there) and run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install_macro.ps1
 ```
 
 Windows asks for administrator permission: this copies one file to `C:\ProgramData\Trimble\MacroCommands3\MCP`,
-which normal users can't write to, and adds **TBC MCP bridge macro** to Windows **Settings > Apps**. **Restart TBC**
+which only administrators can change afterwards (TBC's own cache file in it stays writable for you), and adds **TBC MCP bridge macro** to Windows **Settings > Apps**. **Restart TBC**
 afterwards. To remove it later, uninstall it from Settings > Apps, or run the same command with `-Uninstall` on the end.
 
 Update the macro and the MCP server together: bridge 0.3 needs server 0.6 (its session key), and `bridge_status`
@@ -151,7 +158,8 @@ claude mcp add --scope user tbc -- py -3.12 "C:\Tools\tbc-mcp\mcp_server\tbc_mcp
 ```
 
 **Claude Desktop:** open Settings > Developer > Edit Config, and add the `tbc` entry from `mcp_config_example.json`
-to `claude_desktop_config.json`, with the path changed to your folder. Restart Claude Desktop.
+to `claude_desktop_config.json`, with the path changed to your folder. Every backslash is doubled in that file:
+`C:\\Tools\\tbc-mcp\\mcp_server\\tbc_mcp_server.py`. Restart Claude Desktop.
 
 **Other MCP apps:** register a stdio server whose command is `py` with arguments
 `-3.12 <your folder>\mcp_server\tbc_mcp_server.py`.
@@ -183,7 +191,7 @@ itself when TBC restarts.
 
 Each TBC window that turns the connection on is a numbered session on its own port (Session 1 on 47821 up to
 Session 10 on 47830). With one, the AI uses it by itself; with several, it asks you which number and switches with
-`tbc_session`. If the chosen window closes (say TBC restarted), calls stop with `TBC.UNAVAILABLE` until you pick
+`tbc_session`. If the chosen window closes while another is open, calls stop with `TBC.UNAVAILABLE` until you pick
 a session again, even when only one is left: the AI never moves into another project by itself.
 
 If the AI skipped reading `working_safely_in_tbc`, the first answer it gets in a chat brings your preferences and the
@@ -191,17 +199,36 @@ practices anyway (`for_this_user`), with a reminder to read the skill.
 
 ### Updating
 
-Download the new release and unzip it over the old folder. What the AI learned on your PC isn't in that folder (it
-is in `Documents\Project Knowledge\tbc`), so nothing is lost. Re-run `install_macro.ps1` only when the
-release notes say the macro changed; `bridge_status` shows a `version_warning` when the macro and the server don't
-match.
+Swap the old folder for the new one, under the same name, so your AI app's settings stay as they are:
 
-**Coming from 0.6.0:** 0.6.1 only updates this README; the macro is the same (bridge 0.3.0), so unzip it over the old
-folder and restart your AI app. No reinstall.
+1. Close your AI app (and TBC, when the release notes say the macro changed).
+2. Download the new release and unzip it next to the old folder (into `C:\Tools`): you get `C:\Tools\tbc-mcp-vX.Y.Z`.
+   Don't unzip it into or over the old folder: the zip has its own folder inside, so the AI app would go on running
+   the old version.
+3. Rename the old folder `tbc-mcp` to `tbc-mcp-old`, and the new one to `tbc-mcp`. (If your AI app's settings name
+   another folder, give the new one that name: it is the folder that holds `mcp_server`.)
+4. When the release notes say the macro changed, run `install_macro.ps1` from the new folder (admin).
+5. Start your AI app (and TBC), and ask it to run `bridge_status`: it shows the server's version, and a
+   `version_warning` when the macro and the server don't match. Then you can delete `tbc-mcp-old`.
 
-**Coming from 0.5 (the macro changed):** close TBC, unzip 0.6 over the old folder, run `install_macro.ps1` again
-(admin), start TBC and restart your AI app. Your AI app's settings stay as they are: the server's path doesn't
-change. What's different afterwards:
+What the AI learned on your PC isn't in that folder (it is in `Documents\Project Knowledge\tbc`), so nothing is lost.
+With a git clone, `git pull` replaces steps 2 and 3.
+
+**Coming from 0.6.0 or 0.6.1 (the macro changed: bridge 0.3.1):** all five steps, with TBC closed until the macro is
+installed. 0.6.2 fixes problems found in a full check of the program and adds no features. What you may notice:
+
+- **AI Permissions, Pause and the password now apply in every open TBC window** as soon as you change them in one.
+- **Turning the connection off, or setting a password, also stops requests that were still waiting.**
+- If you cancel closing TBC, the light and the **TBC MCP** tab come back after about 10 seconds.
+- A request that can't be handled, or AI code that calls itself without end, gives an error instead of closing TBC.
+- A query (`execute_python read_only=true`) can't save the project or start TBC commands.
+- With `TBC_MCP_ALLOW_PYTHON=0` the AI can't save new scripts either.
+- The installer closes TBC MCP's macro folder to other users of the PC. If you keep files of your own in
+  `MacroCommands3\MCP`, it stops and names them: move them out first.
+- If your preferences file is damaged, it is left as it is and the AI tells you, instead of starting a new one over it.
+
+**Coming from 0.5 (the macro changed):** all five steps, with TBC closed until the macro is installed. What's
+different afterwards:
 
 - The bridge is switched on from the new **TBC MCP** ribbon tab (**Macros > MCP > MCP Bridge** still works).
 - The old `%TEMP%\tbc_mcp_bridge.json` file is gone: the bridge writes a session file with its key in
@@ -211,8 +238,8 @@ change. What's different afterwards:
 - If you run more than one TBC with the connection on, the AI asks which session to work in.
 
 Coming from 0.3: lessons, skills, scripts, panel notes and preferences the AI saved into the old folder's
-`knowledge\` are not moved automatically. To keep them, copy what you added (for example new skill files, or your
-own lines of `memory\lessons.jsonl`) into `Documents\Project Knowledge\tbc\` with the same layout. A job's
+`knowledge\` are not moved automatically. To keep them, before you delete the old folder, copy what you
+added (for example new skill files, or your own lines of `memory\lessons.jsonl`) into `Documents\Project Knowledge\tbc\` with the same layout. A job's
 old notes file (`projects\<job>.json`) is moved into the job's database the first time any tool of the suite opens it.
 
 ---
@@ -224,6 +251,7 @@ old notes file (`projects\<job>.json`) is moved into the job's database the firs
 1. Open TBC and your project, click **AI Connection** on the **TBC MCP** tab (green).
 2. Talk to your AI in plain language. It reads the project, runs TBC commands, fills in panels and checks the result.
 3. When you're done, click **AI Connection** again (red) or just close TBC - the AI server shuts itself down with TBC.
+   Next time, start your AI app again too (before or after TBC, either works), so it starts a new server.
 
 The first time in each chat the AI reads its operating rules (`working_safely_in_tbc`, which also brings your
 preferences, the suite's practices and your own skills) and your license summary, so it knows what it may do and
@@ -241,13 +269,15 @@ Several layers decide what the AI may do. The first ones are yours, on the ribbo
   - **Edit**: the dedicated tools and TBC's own commands may change the project; Python that changes it is refused.
   - **Edit + Python**: everything (the default).
   - **Pause**: everything stops except `bridge_status`, until you resume. Work already queued is stopped too.
-  The setting is kept for your Windows user (`%LOCALAPPDATA%\TBC-MCP\ai-permissions.json`); a damaged file falls back
-  to Read only. Your own clicks in TBC are never limited.
+  The setting is kept for your Windows user (`%LOCALAPPDATA%\TBC-MCP\ai-permissions.json`) and applies to all your TBC
+  windows; a damaged file falls back to Read only. The level, Pause and the password also apply to what the AI does in standard Windows dialogs (a
+  button, a file name). Your own clicks in TBC are never limited.
 - **Optional password.** With a password set on the ribbon, an AI must unlock the session once (`tbc_session
-  action=unlock`, with the password you give it). Five wrong tries block unlocking for a minute. It is stored
+  action=unlock`, with the password you give it). It applies to all your TBC windows. Five wrong tries block unlocking for a minute. It is stored
   encrypted for your Windows user (DPAPI). A password typed into a chat stays in that chat's history.
 - **A failed call says whether it ran** (`outcome`): `not_started` (nothing changed), `failed` (TBC reported an error)
-  or `unknown` (no answer came back: the AI checks the project before anything else, never just resends).
+  or `unknown` (no answer came back, or the call stopped at a later step after part of it was already done: the AI
+  checks the project before anything else, never just resends).
 - **The safety layer** below (license check, pacing, popups, deletes the TBC way) works at every level.
 - **These are guardrails, not a security boundary**: a program running under your own Windows account could still
   read the session key. Work on copies of important projects.
@@ -278,8 +308,8 @@ Several layers decide what the AI may do. The first ones are yours, on the ribbo
 
 ### Good habits
 
-- **Save first, or work on a copy**, before big project-wide changes. Every change the AI makes through the API is
-  one undo step (Ctrl+Z in TBC).
+- **Save first, or work on a copy**, before big project-wide changes. A change through a dedicated tool is one undo
+  step (Ctrl+Z in TBC); in a command panel each press of a button such as Apply is its own.
 - **Tell it your preferences once** ("leave Layer Manager open", "don't use online tools") - they are saved and
   given to every AI in every future chat. Ask *"list my preferences"* to see them. Rules your company follows on
   every job, whatever the program ("point IDs are plain numbers, descriptions go in the feature code"), are
@@ -289,8 +319,8 @@ Several layers decide what the AI may do. The first ones are yours, on the ribbo
   Dimension, Insert Image ...). The AI will say so; do that click and it carries on.
 - **Things it won't do on its own:** print, use online services (Connected Workspace, RTX, internet downloads),
   press buttons on license popups, or delete import records.
-- **If TBC crashes**, restart it and switch the bridge on again; tell the AI and it carries on. It logs crashes and
-  looks for causes on its side.
+- **If TBC crashes**, start it and switch the bridge on again, start the AI server again
+  ([how](#after-tbc-closed-or-crashed)), and tell the AI: it checks the project and carries on.
 
 ### When it learns something
 
@@ -310,8 +340,9 @@ automatically. It keeps three kinds of knowledge apart, the same way as the rest
 
 ## Tool catalog
 
-Coordinates use the project's display units (x = easting, y = northing) unless you ask for meters. Objects are
-identified by their integer `serial`.
+Coordinates use the project's display units (x = easting, y = northing) unless you ask for meters. Two things are
+always in meters, as TBC stores them: raw object properties (the property list of `get_entity`, the values of
+`set_properties`) and code run with `execute_python`. Objects are identified by their integer `serial`.
 
 <details open>
 <summary><b>Connection, project and data</b> (12 tools)</summary>
@@ -337,10 +368,10 @@ identified by their integer `serial`.
 
 | Tool | What it does |
 |---|---|
-| `create_points` | new points; numeric IDs by default, feature codes go in the Feature code box |
+| `create_points` | new points; numeric IDs by default, feature codes go in the Feature code box; an ID that exists or is given twice is refused; stops at a TBC error report or license popup and says how far it got |
 | `create_linestring` | a linestring from a list of vertices |
 | `create_layer` | a new layer |
-| `set_properties` | change name, layer and other properties |
+| `set_properties` | change name, layer and other properties (lengths and heights in meters) |
 | `delete_entities` | delete through TBC's own Delete command (layers too) |
 | `save_project` | save the open project |
 
@@ -405,7 +436,7 @@ identified by their integer `serial`.
 
 | Tool | What it does |
 |---|---|
-| `execute_python` | run IronPython inside TBC with the SDK loaded; `read_only=true` runs it as a query that is always rolled back (allowed at every AI permission level); code that changes the project needs **Edit + Python** on the ribbon; turn the tool off with `TBC_MCP_ALLOW_PYTHON=0` |
+| `execute_python` | run IronPython inside TBC with the SDK loaded; `read_only=true` runs it as a query that is always rolled back (allowed at every AI permission level); code that changes the project needs **Edit + Python** on the ribbon; turn the tool off with `TBC_MCP_ALLOW_PYTHON=0` (saving scripts is refused then too; scripts already saved still run) |
 
 </details>
 
@@ -420,20 +451,20 @@ TBC is a big, busy application. These guardrails are built into the tools, so ev
 | **License check first** | Unlicensed commands are declined up front, so TBC never throws a license popup at you. |
 | **Ask before acting** | Commands that act immediately or open a web page need an explicit `confirm=true`, so the AI asks you first. |
 | **Paced launches** | At least 2.5 s between commands, and a panel must finish loading before anything is typed into it. |
-| **Waits for Compute Project** | Nothing happens while TBC is computing, and a progress window is never cancelled. |
-| **Gentle with popups** | Only Cancel, Close or No are ever pressed automatically; otherwise the popup is closed with X. The exception is a short list of information popups whose only button is OK and that save nothing (such as Projection Definition after the first grid point): those are answered with OK and listed in `popups_answered`. TBC error reports are logged and work stops. |
+| **Waits for Compute Project** | Nothing happens while TBC is computing, and no button of a progress window can be pressed. |
+| **Gentle with popups** | A popup is backed out of with Cancel, else Close, Abort or No; without those it is closed with X. No command is started while a popup is open, and on a license popup every other button is refused, whichever tool asks for it, unless you tell the AI to press it. The exception is a short list of information popups whose only button is OK and that save nothing (such as Projection Definition after the first grid point): those are answered with OK and listed in `popups_answered`. TBC error reports are logged and work stops. |
 | **Field-order guards** | Panels that need one field before another (for example Divide Area's area before its baseline) are filled in a safe order. |
 | **Settle time** | A short pause after each entry lets TBC finish drawing previews before the next step. |
 | **Deletes the TBC way** | Deletion always goes through TBC's own Delete command, and never removes an import's record (that broke the next import). |
 | **Version aware** | Knowledge carries the TBC release it was verified on; newer releases get added sections, nothing older is deleted. |
-| **Privacy first** | Screenshots capture TBC only and are refused when another window covers it. |
+| **Privacy first** | Screenshots capture TBC only and are refused when another application's window covers any part of the view. |
 | **Local only** | The bridge listens on 127.0.0.1 only, one request per connection (at most 1 MiB, within 30 s), and shuts down with TBC. |
 | **Session key** | Every request carries the key of its TBC window's session (a fresh random key each time you turn it on, in your Windows profile); without it nothing runs. |
 | **AI Permissions and Pause** | The level you set on the ribbon is checked inside TBC when a request arrives and again when its turn comes. |
 | **Optional password** | Unlocked once per chat; five wrong tries lock it for a minute. |
 | **Says whether it ran** | Every failed call carries an error code and an `outcome` (not_started / failed / unknown), and advice when the same call keeps failing. |
 | **Big answers fit** | An answer over about 48 KB is cut (lists halved, `cut_lists` says what) and kept for `tbc_report`, so it can't flood the AI's context. |
-| **Undo friendly** | API edits are single undo steps. |
+| **Undo friendly** | A change through a dedicated tool is one undo step; each press in a command panel is its own (points with feature codes: one per point). |
 
 ---
 
@@ -456,7 +487,6 @@ experienced. It lives in two layers with the same layout:
 | `memory\lessons.jsonl` | gotchas and facts; the ones for a command pop up when it opens or when code uses it | `tbc_memory` |
 | `commands\*.json` | the layout of every command panel opened so far | automatic |
 | `scripts\*.py` | reusable, parameterised scripts; old versions in `scripts\_archive\` | `tbc_script` |
-| `memory\crash_log.md` | crash investigations on this machine (learned folder only) | - |
 | `memory\tbc_errors.log` | TBC error popups the tools caught (learned folder only) | - |
 
 **Built in today:** 6 preferences, 19 skills, 82 lessons, 117 recorded panel layouts and 2 scripts, all verified on
@@ -590,7 +620,7 @@ Documents\Project Knowledge\     (or PROJECT_KNOWLEDGE_DIR; an existing Civil3DM
   are; the first time a tool writes to the job it moves them into its database once (each note keeps its author and times) and renames the file
   `<job>.json.imported`.
 - **Good practices** (`tbc_practices`): engineering and company practice for every job, in `practices.json`. All
-  three tools read them, and the AI sees them at the start of every chat next to your preferences. TBC changes only
+  three tools read them, and the AI gets them with `working_safely_in_tbc`, next to your preferences. TBC changes only
   the entries it added (`"source": "tbc"`), and asks you before adding one.
 - **Private stays private.** License details, the bridge's session token and paths inside your user profile are
   refused in facts and practices, and per-user folders (AppData, temp) can't be linked.
@@ -611,8 +641,8 @@ have to match: install any of them, in any order, and they share the folder abov
 
 ### Every user, every license
 
-Each time the server starts it builds a fresh **license profile** in about half a second: your licensed features
-with expiry dates, maintenance dates, and which of TBC's ~1,180 commands you can run. Commands are also checked
+The first time it's needed after the server starts, a fresh **license profile** is built in about half a second: your
+licensed features with expiry dates, maintenance dates, and which of TBC's ~1,180 commands you can run. Commands are also checked
 live before they run, and skill search flags recipes that rely on commands your license doesn't include, so a
 knowledge base written on one machine is safe to share with another.
 
@@ -665,7 +695,7 @@ Selection 12/12. The two misses (Explode, Explode Points) weren't failures: they
 explodable points the empty test project didn't have.
 
 Run the Linework suite yourself (it cleans up after itself, and writes its results to
-`tests\linework_results.json`):
+`tests\linework_results.json`; the tests are in the git repository, not in the release zip):
 
 ```bash
 py -3.12 tests\linework_tests.py
@@ -681,14 +711,14 @@ All settings are optional environment variables.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TBC_MCP_ALLOW_PYTHON` | `1` | set to `0` to turn off `execute_python` |
+| `TBC_MCP_ALLOW_PYTHON` | `1` | set to `0` to turn off `execute_python` and saving scripts (scripts already saved still run) |
 | `TBC_MCP_EXIT_WITH_TBC` | `1` | shut the server down when TBC closes |
 | `TBC_MCP_TIMEOUT` | `120` | seconds to wait for a bridge reply |
 | `TBC_MCP_IDLE_TIMEOUT` | `900` | longest wait for Compute Project, in seconds |
 | `TBC_MCP_COMMAND_GAP` | `2.5` | minimum seconds between command launches |
 | `TBC_MCP_KNOWLEDGE_DIR` | `<shared folder>\tbc` | where what the AI learns about driving TBC is saved (the built-ins in `knowledge\` are always read too) |
 | `PROJECT_KNOWLEDGE_DIR` | `Documents\Project Knowledge` | the suite's shared folder (`CIVIL3D_KNOWLEDGE_DIR`, its earlier name, still works; an existing `Documents\Civil3DMcp-KnowledgeBase` is used as it is until you rename it to `Project Knowledge`): project databases, `practices.json` and (by default) TBC's learned know-how; set it the same for all three tools, on a local disk |
-| `TBC_MCP_USER_DIR` | `%LOCALAPPDATA%\TBC-MCP` | private per-user folder for license profiles (the bridge keeps its session files, AI permissions, password and log there too) |
+| `TBC_MCP_USER_DIR` | `%LOCALAPPDATA%\TBC-MCP` | private per-user folder for the license profiles, and only those: the bridge's session files, AI permissions, password and log always stay in `%LOCALAPPDATA%\TBC-MCP` |
 | `TBC_MCP_SESSIONS_DIR` | `%LOCALAPPDATA%\TBC-MCP\sessions` | where the server reads the session files; for tests only |
 | `TBC_MCP_MAX_INLINE_KB` | `48` | answers larger than this are cut and kept for `tbc_report` |
 | `TBC_MCP_INFO` | `%TEMP%\tbc_mcp_bridge.json` | bridge 0.2.0's info file, read only when no session file exists (an older macro keeps working until it is reinstalled); for tests with a stand-in bridge |
@@ -745,9 +775,12 @@ different releases. Install both from the same release (`install_macro.ps1`, res
   Analyzer installed, or copy the newest file from `Documents\Project Knowledge\projects\<job>.backups\` over
   `<job>.db` (keep the damaged file). TBC MCP never writes to a damaged database.
 
-**TBC crashed mid-task**
-- TBC can be temperamental. Restart it, switch the bridge back on and carry on; the server reconnects. Crashes are
-  noted in `memory\crash_log.md` of the learned folder and investigated, so anything the MCP is doing wrong gets fixed.
+<a id="after-tbc-closed-or-crashed"></a>
+**TBC crashed or was closed, and the AI's TBC tools stopped working**
+- The MCP server shuts down with TBC, and the AI app has to start it again. Start TBC, open the project and switch the
+  bridge back on; then restart your AI app. In Claude Code in a terminal, `/mcp` > `tbc` > **Reconnect** does it without
+  a restart. Tell the AI to check the project before it carries on: what wasn't saved is gone. TBC can be
+  temperamental; the AI doesn't record crashes.
 
 **A tool says it needs a pick in the Plan View**
 - A few commands (Capture Outline, Fillet/Chamfer, Angular Dimension, Insert Image, Legal Description) only accept
@@ -757,6 +790,9 @@ different releases. Install both from the same release (`install_macro.ps1`, res
 ---
 
 ## Under the hood
+
+The release zip has what TBC MCP needs to run. `docs\`, `CLAUDE.md`, `tests\` and `tools\` are only in the git
+repository.
 
 | Path | What it is |
 |---|---|
