@@ -214,6 +214,10 @@ Swap the old folder for the new one, under the same name, so your AI app's setti
 What the AI learned on your PC isn't in that folder (it is in `Documents\Project Knowledge\tbc`), so nothing is lost.
 With a git clone, `git pull` replaces steps 2 and 3.
 
+**Coming from 0.6.2 (the macro didn't change):** skip step 4. 0.6.3 fixes one thing: six digits in a file name count as a
+date only when they read as one, so "Parcel 100200" and "Parcel 100300" are no longer versions of one drawing when the
+AI looks for the latest.
+
 **Coming from 0.6.0 or 0.6.1 (the macro changed: bridge 0.3.1):** all five steps, with TBC closed until the macro is
 installed. 0.6.2 fixes problems found in a full check of the program and adds no features. What you may notice:
 

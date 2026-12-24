@@ -393,6 +393,9 @@ Fixed in 0.6.2 (bridge 0.3.1), after a full audit; no new features:
 - **Know-how and job databases:** damaged files are never saved over; stale locks; corrections of facts; one folder, one
   job; whole-name matches in `entity`.
 
+Fixed in 0.6.3 (bridge 0.3.1, unchanged): six digits in a file name are a date only when they read as one
+(`projects._SIX_DIGIT_DATE`, the same rule in all three programs); three more indexes in the schema.
+
 Still open (left as they are, with the reason):
 
 - `import_export.py` relies on a non-public field named `a`, which may change between TBC releases: needs a live

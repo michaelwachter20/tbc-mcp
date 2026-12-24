@@ -144,7 +144,7 @@ IPY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ipy")
 
 # Reported to the client in the initialize answer (serverInfo)
 SERVER_NAME = "tbc-mcp"
-SERVER_VERSION = "0.6.2"
+SERVER_VERSION = "0.6.3"
 # The bridge macro this server was written with; an older one is told to be updated (bridge_status, advice)
 BRIDGE_EXPECTED = "0.3.1"
 # MCP protocol revisions this server answers with; the first is used when the client asks for one not listed
