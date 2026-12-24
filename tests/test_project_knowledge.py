@@ -114,8 +114,8 @@ def sql(path, query, args=()):
 # --- 0. the shipped schema and fixtures are project-analyzer's -------------------------------------------------
 # The contract copies' SHA-256 as project-analyzer's schema/sync_copies.py prints them (CRLF read as LF for text), so
 # drift is caught even where that repository isn't checked out. Update them with the copies.
-CONTRACT_SHA = {"mcp_server/project-db.sql": "44c31481779f67dc3187f4f66e3a81f48c40b1c1c0452505456550473a218abb",
-                "tests/fixtures/fixture.db": "451ee3ea467c7bcdc5ebad3b0866ce0b6597ea5e102582a7831ae2e9cfbf8a0b",
+CONTRACT_SHA = {"mcp_server/project-db.sql": "1340168a2e1250d0ac3ca9aa4ab13b985a89fbfa4bbe2aea4820e3ee3028505b",
+                "tests/fixtures/fixture.db": "f2c7bdbe47e8834bebc10814461498b9bd656b53ad9e2fdf33775c5742ebb16d",
                 "tests/fixtures/fixture-practices.json": "f2021ce1b963686cec2270567e8050e25bdb814c6cff76412c2f8338dbcdafa6"}
 for ours, expected in CONTRACT_SHA.items():
     check(sha(os.path.join(repo, *ours.split("/")), not ours.endswith(".db")) == expected, "%s has the recorded SHA-256" % ours)
@@ -687,6 +687,10 @@ check(P.series_key("New Culvert.dwg") != P.series_key("Old Culvert.dwg") and P.s
       "'New' and 'Old' at the start are part of a name; at the end they're a version")
 check(P.series_key("C-101 rev2 (2).dwg") == "c 101" and P.series_key("Site Plan current copy.pdf") == "site plan",
       "series_key matches the analyzer's (dates, rev N, current, (2) taken out)")
+check([P.series_key(n) for n in ("Parcel 100200.dwg", "Parcel 100300.dwg", "330500 Pipe.pdf", "321216 Paving.pdf", "033000 Concrete.pdf")]
+      == ["parcel 100200", "parcel 100300", "330500 pipe", "321216 paving", "033000 concrete"]
+      and {P.series_key(n) for n in ("Base 031226.dwg", "Base 260312.dwg", "Base_122598 rev2.dwg")} == {"base"},
+      "six digits are taken out of a name only when they are a date")
 r = P.latest("C-104", None, vce)
 check(r["series"] == [] and "no version list" in r["hint"], "latest: no version list yet -> a hint, no error")
 for row in (("s1", "c 104", "cad", 1, "0000000000000003", "Drawings\\Old\\C-104 rev1.dwg", "2026-09-01T10:00:00.000Z", None, "1", 0, None),
